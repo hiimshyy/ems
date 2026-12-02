@@ -6,7 +6,7 @@ EMS AI Engine (`ems-ai-engine`, Python ≥3.10) — a bounded PoC of edge analyt
 
 **Language split:** code, docstrings, and tests are English; README and `docs/*.md` are Vietnamese. Keep that split.
 
-Not a git repository (no commits/branches available).
+Git repository, local only (branch `main`, no remote). Measured data (`data/*.csv`, `*.sqlite`), build/temp artifacts, `.agents/`, and `.claude/` are gitignored; never commit captured measurements. `.gitattributes` forces LF for `*.sh` so scripts run on the Jetson.
 
 ## Commands
 

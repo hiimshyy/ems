@@ -1,0 +1,2 @@
+# Shell scripts run on the Jetson (Linux); keep LF regardless of core.autocrlf.
+*.sh text eol=lf
