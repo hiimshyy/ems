@@ -1,0 +1,73 @@
+{
+  "config_version": "1.0",
+  "bucket_width_seconds": 3600,
+  "allowed_lateness_seconds": 300,
+  "metric_specs": [
+    {
+      "utility": "electric", "metric": "active_power", "kind": "instant",
+      "canonical_unit": "kW", "unit_factors": {"W": "0.001"}
+    },
+    {
+      "utility": "water", "metric": "volume", "kind": "counter",
+      "canonical_unit": "m3", "unit_factors": {"L": "0.001"}
+    },
+    {
+      "utility": "gas", "metric": "volume", "kind": "interval",
+      "canonical_unit": "Nm3", "unit_factors": {}
+    }
+  ],
+  "streams": [
+    {
+      "source_id": "synthetic-ems", "meter_id": "electric-main",
+      "utility": "electric", "metric": "active_power",
+      "representation": "instant", "unit": "kW", "expected_period_seconds": 3600,
+      "min_bucket_coverage": 1.0,
+      "threshold_rules": [
+        {
+          "rule_id": "synthetic-power-limit", "version": "rule-test-1",
+          "upper": 30, "scale": 1,
+          "severity": {"medium_at": 3, "high_at": 5}
+        }
+      ],
+      "baseline": {
+        "version": "baseline-test-1", "lookback": 12, "min_history": 3,
+        "score_threshold": 2, "min_scale": 1,
+        "severity": {"medium_at": 3, "high_at": 5}
+      },
+      "forecast": {
+        "version": "forecast-test-1", "model": "last_value",
+        "horizon": 2, "history_buckets": 12, "min_history": 3,
+        "value_domain": "signed"
+      }
+    },
+    {
+      "source_id": "synthetic-ems", "meter_id": "water-main",
+      "utility": "water", "metric": "volume",
+      "representation": "counter_delta", "unit": "m3", "expected_period_seconds": 3600,
+      "min_bucket_coverage": 1.0,
+      "allocation": "uniform",
+      "forecast": {
+        "version": "forecast-test-2", "model": "moving_average",
+        "horizon": 1, "history_buckets": 6, "window": 3,
+        "value_domain": "nonnegative"
+      }
+    },
+    {
+      "source_id": "synthetic-ems", "meter_id": "gas-main",
+      "utility": "gas", "metric": "volume",
+      "representation": "interval_total", "unit": "Nm3", "expected_period_seconds": 3600,
+      "min_bucket_coverage": 1.0,
+      "condition": {
+        "reference_start": "2026-10-01T00:00:00Z",
+        "reference_end": "2026-10-10T00:00:00Z",
+        "config": {
+          "version": "condition-test-1", "window_seconds": 86400,
+          "expected_interval_seconds": 3600, "persistence_windows": 3,
+          "min_coverage": 0.8, "min_reference": 3,
+          "min_scale": 1, "shift_threshold": 2, "trend_threshold": 1,
+          "severity": {"medium_at": 3, "high_at": 5}
+        }
+      }
+    }
+  ]
+}

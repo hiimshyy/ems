@@ -1,0 +1,49 @@
+# systemd unit: capture main-station MQTT payloads into immutable L0 SQLite.
+# Install to /etc/systemd/system/ems-ai-capture.service.
+# /edge-jetson/ai_core/.venv is created with uv (see docs/JETSON_CAPTURE_SERVICE.md).
+# Settings and the MQTT password live in /etc/ems-ai/capture.env (root:root, 0600);
+# systemd reads that file before dropping privileges to the emsai user.
+
+[Unit]
+Description=EMS AI - MQTT capture into L0 (main electric station)
+Wants=network-online.target
+After=network-online.target
+# Stop restarting when capture keeps failing (bad credentials, L0 limit reached).
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=emsai
+Group=emsai
+EnvironmentFile=/etc/ems-ai/capture.env
+Environment=PYTHONUNBUFFERED=1
+StateDirectory=ems-ai
+StateDirectoryMode=0750
+UMask=0027
+ExecStart=/edge-jetson/ai_core/.venv/bin/ems-ai capture \
+    --db ${EMS_DB} \
+    --host ${MQTT_HOST} --port ${MQTT_PORT} \
+    --topic ${MQTT_TOPIC} \
+    --client-id ${MQTT_CLIENT_ID} \
+    --username ${MQTT_USERNAME} --password-env MQTT_PASSWORD \
+    --protocol 3.1.1 --qos ${MQTT_QOS} --no-tls \
+    --max-payload-bytes ${MAX_PAYLOAD_BYTES} \
+    --max-raw-records ${MAX_RAW_RECORDS} \
+    --max-total-raw-payload-bytes ${MAX_TOTAL_RAW_PAYLOAD_BYTES}
+Restart=on-failure
+RestartSec=30
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

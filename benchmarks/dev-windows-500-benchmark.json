@@ -1,0 +1,47 @@
+{
+  "platform": {
+    "system": "Windows",
+    "machine": "AMD64",
+    "python": "3.12.10"
+  },
+  "engine_version": "0.1.0",
+  "engine_code_hash": "b3121ceae840df6647551e92c5865f2f67a0c40f5130a8bb7398957a03b168de",
+  "config_sha256": "697be33dd4b7da91a4af8099e6f51a1f73803b57714f227894cc2da3dd18bc85",
+  "input_event_ids_sha256": "1af7ec2ddb92da4ecdbad94a5a4cf4e9b138fd6c271b89f68f9dea00738f23f0",
+  "decoder_version": "draft_json_v1",
+  "snapshot": {
+    "raw_records": 1500,
+    "total_payload_bytes": 434670,
+    "largest_payload_bytes": 310
+  },
+  "memory_note": "Linux process_peak_rss_bytes is process lifetime high-water mark; null when unavailable",
+  "runs": [
+    {
+      "wall_seconds": 0.04997400000002017,
+      "cpu_seconds": 0.046875,
+      "decoded_measurements": 1500,
+      "raw_decode_errors": 0,
+      "rejected_measurements": 0,
+      "rss_bytes": null,
+      "process_peak_rss_bytes": null
+    },
+    {
+      "wall_seconds": 0.04796130000022458,
+      "cpu_seconds": 0.046875,
+      "decoded_measurements": 1500,
+      "raw_decode_errors": 0,
+      "rejected_measurements": 0,
+      "rss_bytes": null,
+      "process_peak_rss_bytes": null
+    },
+    {
+      "wall_seconds": 0.049830999999812775,
+      "cpu_seconds": 0.046875,
+      "decoded_measurements": 1500,
+      "raw_decode_errors": 0,
+      "rejected_measurements": 0,
+      "rss_bytes": null,
+      "process_peak_rss_bytes": null
+    }
+  ]
+}

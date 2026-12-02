@@ -1,0 +1,269 @@
+"""Anomaly detection runner for the Tram Tong Dien (main electric meter) CSV flow.
+
+This is an adapter, not a new detector. It feeds the causal detectors in
+``anomaly.py`` (rolling median/MAD and engineering thresholds) with the flat,
+high-rate CSV produced for gateway ``F06265036767`` (SELEC MFM384, 3-phase,
+220 V nominal, 50 Hz). No future leakage: every reading is scored only against
+earlier valid readings on the same metric.
+
+Quality mapping from the trust-annotated CSV columns:
+  - empty / non-finite value        -> missing   (data_quality, abstain)
+  - delivery/frame_type/ssf          -> kept as evidence, value still scored
+
+Engineering thresholds below are grid-tolerance and nameplate defaults, NOT
+operator-approved plant limits. ponytail: hard bounds are placeholders; replace
+with operator sign-off before any plant use. Baseline (median/MAD) cutoffs are
+statistical, so they adapt to the data and need no engineering input.
+
+Usage:
+    python -m ems_ai.tramtong_anomaly data/tram-tong-20261028-29-overnight-trust.csv
+    python -m ems_ai.tramtong_anomaly data/tram-tong-20261028-29-overnight.csv --max-report 20
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import csv
+import sys
+from datetime import datetime
+from math import isfinite
+
+from .anomaly import (
+    BaselineConfig,
+    Observation,
+    SeverityBands,
+    ThresholdRule,
+    detect_baseline_residuals,
+    detect_thresholds,
+)
+
+
+# Trust-file columns that are not measurements. The plain CSV lacks these.
+TRUST_COLS = ("delivery", "trust", "frame_type", "seconds_since_full_frame")
+
+# Model version strings travel into every detection for traceability.
+THRESHOLD_VERSION = "tramtong-threshold-draft-1"
+BASELINE_VERSION = "tramtong-baseline-draft-1"
+
+
+def _bands(medium: float, high: float) -> SeverityBands:
+    return SeverityBands(medium_at=medium, high_at=high)
+
+
+# Engineering threshold rules keyed by metric column.
+# scale = physical units per 1.0 of score; severity cutoffs are score multiples.
+# ponytail: bounds are grid-tolerance/nameplate placeholders, not plant limits.
+THRESHOLD_RULES: dict[str, ThresholdRule] = {
+    "frequency_hz": ThresholdRule(
+        rule_id="freq_grid_band",
+        version=THRESHOLD_VERSION,
+        scale=0.1,  # 0.1 Hz per score unit
+        severity=_bands(2.0, 5.0),  # medium at 0.2 Hz, high at 0.5 Hz outside band
+        lower=49.5,
+        upper=50.5,
+    ),
+    "voltage_phase_a_v": ThresholdRule(
+        rule_id="volt_a_tolerance",
+        version=THRESHOLD_VERSION,
+        scale=11.0,  # 5% of 220 V per score unit
+        severity=_bands(1.0, 2.0),  # medium at +/-5%, high at +/-10%
+        lower=187.0,  # 220 - 15%
+        upper=253.0,  # 220 + 15%
+    ),
+    "voltage_phase_b_v": ThresholdRule(
+        rule_id="volt_b_tolerance",
+        version=THRESHOLD_VERSION,
+        scale=11.0,
+        severity=_bands(1.0, 2.0),
+        lower=187.0,
+        upper=253.0,
+    ),
+    "voltage_phase_c_v": ThresholdRule(
+        rule_id="volt_c_tolerance",
+        version=THRESHOLD_VERSION,
+        scale=11.0,
+        severity=_bands(1.0, 2.0),
+        lower=187.0,
+        upper=253.0,
+    ),
+}
+
+# Metrics scored by rolling median/MAD against their own recent history.
+# min_scale is a floor in the metric unit so flat histories do not over-flag.
+BASELINE_METRICS: dict[str, float] = {
+    "average_current_a": 0.5,
+    "total_active_power_kw": 0.3,
+    "total_apparent_power_kva": 0.3,
+    "total_reactive_power_kvar": 0.3,
+    "total_power_factor": 0.05,
+    "voltage_phase_a_v": 1.0,
+    "voltage_phase_b_v": 1.0,
+    "voltage_phase_c_v": 1.0,
+}
+
+# A time gap longer than this resets baseline history: a reading after a long
+# silence must not be scored against pre-gap context. 60 s sits well above the
+# ~1.8 s live cadence and isolates the 30 real gaps seen in the overnight data.
+# ponytail: gap threshold is cadence-derived, not operator-set; revisit if the
+# gateway cadence changes.
+GAP_RESET_SECONDS = 60.0
+
+# Power factor is undefined when almost no current flows, so near-zero load
+# makes it swing wildly and over-flag. Gate it to ``missing`` below this current
+# so the detector abstains instead of scoring meter noise.
+PF_MIN_CURRENT_A = 1.0
+PF_GATE_METRIC = "total_power_factor"
+PF_GATE_ON = "average_current_a"
+
+
+def _baseline_config(min_scale: float) -> BaselineConfig:
+    # lookback 300 ~ last 300 readings of context; threshold 6 MAD is a common
+    # robust-outlier cutoff. These are statistical, not engineering, choices.
+    return BaselineConfig(
+        version=BASELINE_VERSION,
+        lookback=300,
+        min_history=30,
+        score_threshold=6.0,
+        min_scale=min_scale,
+        severity=_bands(6.0, 10.0),
+    )
+
+
+def _parse_ts(text: str) -> datetime:
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def _to_value(raw: str | None) -> float | None:
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return value if isfinite(value) else None
+
+
+def read_all(path: str, metrics: list[str]) -> tuple[dict[str, list[Observation]], collections.Counter]:
+    """Read every requested metric in one file pass into causal Observations.
+
+    Empty or non-finite values become ``missing`` so the detectors abstain
+    rather than invent a number. ``total_power_factor`` is additionally gated to
+    ``missing`` when ``average_current_a`` is below ``PF_MIN_CURRENT_A``, because
+    power factor is meaningless at near-zero load. The counter tallies
+    delivery/frame context when the trust columns are present.
+    """
+    series: dict[str, list[Observation]] = {m: [] for m in metrics}
+    context: collections.Counter = collections.Counter()
+    with open(path, encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        fields = reader.fieldnames or []
+        missing_cols = [m for m in metrics if m not in fields]
+        if missing_cols:
+            raise KeyError(f"metrics not in CSV columns: {missing_cols}")
+        has_trust = "delivery" in fields
+        for row in reader:
+            ts = _parse_ts(row["timestamp"])
+            if has_trust:
+                context[f"delivery={row.get('delivery')}"] += 1
+                context[f"frame={row.get('frame_type')}"] += 1
+            current = _to_value(row.get(PF_GATE_ON)) if PF_GATE_ON in fields else None
+            for metric in metrics:
+                value = _to_value(row.get(metric))
+                if (metric == PF_GATE_METRIC and value is not None
+                        and (current is None or current < PF_MIN_CURRENT_A)):
+                    value = None  # gate: load too low for power factor to mean anything
+                quality = "valid" if value is not None else "missing"
+                series[metric].append(Observation(timestamp=ts, value=value, quality=quality))
+    return series, context
+
+
+def split_on_gaps(observations: list[Observation], gap_seconds: float) -> list[list[Observation]]:
+    """Cut a series wherever consecutive timestamps are farther apart than the gap.
+
+    Each segment is scored independently so a reading after a long silence is
+    never compared against pre-gap history.
+    """
+    if not observations:
+        return []
+    segments: list[list[Observation]] = [[observations[0]]]
+    for prev, cur in zip(observations, observations[1:]):
+        if (cur.timestamp - prev.timestamp).total_seconds() > gap_seconds:
+            segments.append([])
+        segments[-1].append(cur)
+    return segments
+
+
+def analyze_metric(observations, metric):
+    """Run the matching detector for one metric and return its detections.
+
+    Threshold rules are stateless per reading, so gaps are irrelevant. Baseline
+    scoring carries history, so the series is split on long gaps and each
+    segment scored independently.
+    """
+    if metric in THRESHOLD_RULES:
+        return detect_thresholds(observations, THRESHOLD_RULES[metric])
+    if metric in BASELINE_METRICS:
+        config = _baseline_config(BASELINE_METRICS[metric])
+        detections = []
+        for segment in split_on_gaps(observations, GAP_RESET_SECONDS):
+            detections.extend(detect_baseline_residuals(segment, config))
+        return detections
+    raise KeyError(f"no detector configured for metric {metric!r}")
+
+
+def summarize(detections):
+    """Collapse a detection list into counts by status and severity."""
+    status = collections.Counter(d.status for d in detections)
+    severity = collections.Counter(d.severity for d in detections if d.status == "anomaly")
+    return status, severity
+
+
+def _fmt_detection(d, metric):
+    ev = d.evidence
+    bits = [f"{d.timestamp.isoformat()}", metric, d.event_type, f"sev={d.severity}"]
+    if d.score is not None:
+        bits.append(f"score={d.score:.2f}")
+    if "value" in ev:
+        bits.append(f"value={ev['value']}")
+    if "baseline_median" in ev:
+        bits.append(f"median={ev['baseline_median']:.4g}")
+    if "bound" in ev and ev["bound"] is not None:
+        bits.append(f"bound={ev['bound']}")
+    return "  " + " ".join(bits)
+
+
+def run(path, max_report):
+    metrics = list(THRESHOLD_RULES) + [m for m in BASELINE_METRICS if m not in THRESHOLD_RULES]
+    total = collections.Counter()
+    print(f"# Tram Tong anomaly report\nsource: {path}\n")
+    series, context = read_all(path, metrics)
+    if context:
+        print("delivery/frame context:", dict(context), "\n")
+    for metric in metrics:
+        observations = series[metric]
+        detections = analyze_metric(observations, metric)
+        status, severity = summarize(detections)
+        total.update(status)
+        anomalies = [d for d in detections if d.status == "anomaly"]
+        detector = "threshold" if metric in THRESHOLD_RULES else "baseline"
+        print(f"## {metric} ({detector})")
+        print(f"   rows={len(observations)} status={dict(status)} severity={dict(severity)}")
+        if anomalies:
+            anomalies.sort(key=lambda d: (d.score or 0.0), reverse=True)
+            for d in anomalies[:max_report]:
+                print(_fmt_detection(d, metric))
+            if len(anomalies) > max_report:
+                print(f"   ... {len(anomalies) - max_report} more anomalies")
+        print()
+    print("# totals by status:", dict(total))
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Anomaly detection for Tram Tong Dien CSV")
+    parser.add_argument("path", help="CSV path (trust-annotated or plain)")
+    parser.add_argument("--max-report", type=int, default=10, help="top anomalies to print per metric")
+    args = parser.parse_args(argv)
+    return run(args.path, args.max_report)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

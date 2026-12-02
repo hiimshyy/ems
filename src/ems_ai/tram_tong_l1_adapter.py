@@ -1,0 +1,109 @@
+"""Bridge decoded L1 register-frame snapshots to the anomaly Observation inputs.
+
+This is the missing link between the existing MQTT decode path
+(`decode_worker` -> `tram_tong_map`, which produces one L1 body per gateway
+frame) and the detectors in `anomaly.py`. The CSV flow analyzed earlier is an
+export of exactly these snapshots, so this adapter lets the detectors run
+straight off decoded L1 without the CSV round-trip.
+
+Each L1 snapshot body carries, per metric, a ``value`` (decimal text or None)
+and a ``words`` provenance tag. Provenance drives quality more precisely than
+the CSV path could:
+
+  in_message / carried + value   -> valid     (fresh or refreshed word)
+  stale                          -> estimated (held word, may be out of date)
+  missing_word                   -> missing   (never seen)
+  issue: non_finite_float        -> invalid   (decoded to NaN/inf)
+
+A rejected L1 record (gateway status frame, unmapped address, decode error) has
+no ``parameters`` block; the whole frame yields ``missing`` for every metric so
+the detector abstains rather than inventing a reading. Power-factor load-gating
+(PF_GATE_ON < PF_MIN_CURRENT_A) is applied here too, matching the CSV path.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Iterable, Mapping
+
+from .anomaly import Observation, Quality
+from .tramtong_anomaly import PF_GATE_METRIC, PF_GATE_ON, PF_MIN_CURRENT_A
+
+
+# L1 snapshot provenance tags (from tram_tong_map) -> anomaly quality flags.
+_PROVENANCE_QUALITY: dict[str, Quality] = {
+    "in_message": "valid",
+    "carried": "valid",
+    "stale": "estimated",
+    "missing_word": "missing",
+}
+
+
+def _parse_received_at(body: Mapping[str, object]) -> datetime:
+    text = body.get("received_at")
+    if not isinstance(text, str):
+        raise ValueError("L1 body missing received_at timestamp")
+    ts = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if ts.tzinfo is None:
+        raise ValueError("L1 received_at must carry a timezone")
+    return ts
+
+
+def _metric_observation(entry: Mapping[str, object] | None, ts: datetime) -> Observation:
+    """One metric's Observation from its L1 parameter entry (or None if absent)."""
+    if entry is None:
+        return Observation(timestamp=ts, value=None, quality="missing")
+    if entry.get("issue") == "non_finite_float":
+        return Observation(timestamp=ts, value=None, quality="invalid")
+    quality = _PROVENANCE_QUALITY.get(entry.get("words"), "invalid")
+    raw = entry.get("value")
+    if quality == "missing" or raw is None:
+        return Observation(timestamp=ts, value=None, quality="missing")
+    try:
+        value = float(raw)  # L1 stores decimal text
+    except (TypeError, ValueError):
+        return Observation(timestamp=ts, value=None, quality="invalid")
+    return Observation(timestamp=ts, value=value, quality=quality)
+
+
+def observations_from_snapshot(
+    body: Mapping[str, object], metrics: Iterable[str]
+) -> dict[str, Observation]:
+    """Map one decoded L1 snapshot body to one Observation per requested metric.
+
+    A rejected frame (no ``parameters``) yields ``missing`` for every metric.
+    PF is gated to ``missing`` when average current is below the load floor.
+    """
+    ts = _parse_received_at(body)
+    parameters = body.get("parameters")
+    if not isinstance(parameters, Mapping):
+        return {m: Observation(timestamp=ts, value=None, quality="missing") for m in metrics}
+
+    metrics = list(metrics)
+    gate_obs = _metric_observation(parameters.get(PF_GATE_ON), ts) if PF_GATE_ON in parameters else None
+    low_load = gate_obs is None or gate_obs.value is None or gate_obs.value < PF_MIN_CURRENT_A
+
+    result: dict[str, Observation] = {}
+    for metric in metrics:
+        obs = _metric_observation(parameters.get(metric), ts)
+        if metric == PF_GATE_METRIC and obs.value is not None and low_load:
+            obs = Observation(timestamp=ts, value=None, quality="missing")  # gate
+        result[metric] = obs
+    return result
+
+
+def series_from_snapshots(
+    bodies: Iterable[Mapping[str, object]], metrics: Iterable[str]
+) -> dict[str, list[Observation]]:
+    """Expand an ordered sequence of L1 snapshot bodies into per-metric series.
+
+    Only ``accepted`` register-frame bodies carry parameters; pass accepted L1
+    bodies in L0 arrival order. The output matches the shape `read_all` produces
+    from CSV, so the same `analyze_metric` / IncrementalBaseline paths apply.
+    """
+    metrics = list(metrics)
+    series: dict[str, list[Observation]] = {m: [] for m in metrics}
+    for body in bodies:
+        per_metric = observations_from_snapshot(body, metrics)
+        for metric in metrics:
+            series[metric].append(per_metric[metric])
+    return series
