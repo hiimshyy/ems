@@ -15,10 +15,17 @@ the CSV path could:
   missing_word                   -> missing   (never seen)
   issue: non_finite_float        -> invalid   (decoded to NaN/inf)
 
-A rejected L1 record (gateway status frame, unmapped address, decode error) has
-no ``parameters`` block; the whole frame yields ``missing`` for every metric so
-the detector abstains rather than inventing a reading. Power-factor load-gating
-(PF_GATE_ON < PF_MIN_CURRENT_A) is applied here too, matching the CSV path.
+``tram_tong_map`` marks held words ``stale`` only once a full frame has
+anchored the cache. In a snapshot whose ``status`` is ``no_full_frame_yet``
+and which has a ``suspected_loss``, held words stay ``carried`` although they
+may be out of date, so there ``carried`` maps to ``estimated`` too.
+
+Pass only accepted register-frame bodies. A rejected L1 record (gateway status
+frame, unmapped address, decode error) carries neither ``parameters`` nor
+``received_at``. A rejection that suggests a data loss reaches the following
+accepted snapshots as ``snapshot.suspected_loss`` and ``stale`` words instead.
+Power-factor load-gating (PF_GATE_ON < PF_MIN_CURRENT_A) is applied here too,
+matching the CSV path.
 """
 from __future__ import annotations
 
@@ -48,13 +55,19 @@ def _parse_received_at(body: Mapping[str, object]) -> datetime:
     return ts
 
 
-def _metric_observation(entry: Mapping[str, object] | None, ts: datetime) -> Observation:
-    """One metric's Observation from its L1 parameter entry (or None if absent)."""
+def _metric_observation(entry: Mapping[str, object] | None, ts: datetime,
+                        carried_untrusted: bool = False) -> Observation:
+    """One metric's Observation from its L1 parameter entry (or None if absent).
+
+    ``carried_untrusted`` maps ``carried`` to ``estimated``.
+    """
     if entry is None:
         return Observation(timestamp=ts, value=None, quality="missing")
     if entry.get("issue") == "non_finite_float":
         return Observation(timestamp=ts, value=None, quality="invalid")
     quality = _PROVENANCE_QUALITY.get(entry.get("words"), "invalid")
+    if carried_untrusted and entry.get("words") == "carried":
+        quality = "estimated"
     raw = entry.get("value")
     if quality == "missing" or raw is None:
         return Observation(timestamp=ts, value=None, quality="missing")
@@ -70,21 +83,28 @@ def observations_from_snapshot(
 ) -> dict[str, Observation]:
     """Map one decoded L1 snapshot body to one Observation per requested metric.
 
-    A rejected frame (no ``parameters``) yields ``missing`` for every metric.
+    A body without ``parameters`` yields ``missing`` for every metric.
     PF is gated to ``missing`` when average current is below the load floor.
+    ``carried`` becomes ``estimated`` when the snapshot has no full frame yet
+    but a suspected loss, because ``tram_tong_map`` marks held words ``stale``
+    only once a full frame has anchored the cache.
     """
     ts = _parse_received_at(body)
     parameters = body.get("parameters")
     if not isinstance(parameters, Mapping):
         return {m: Observation(timestamp=ts, value=None, quality="missing") for m in metrics}
 
+    snapshot = body.get("snapshot")
+    carried_untrusted = (isinstance(snapshot, Mapping)
+                         and snapshot.get("status") == "no_full_frame_yet"
+                         and snapshot.get("suspected_loss") is not None)
     metrics = list(metrics)
     gate_obs = _metric_observation(parameters.get(PF_GATE_ON), ts) if PF_GATE_ON in parameters else None
     low_load = gate_obs is None or gate_obs.value is None or gate_obs.value < PF_MIN_CURRENT_A
 
     result: dict[str, Observation] = {}
     for metric in metrics:
-        obs = _metric_observation(parameters.get(metric), ts)
+        obs = _metric_observation(parameters.get(metric), ts, carried_untrusted)
         if metric == PF_GATE_METRIC and obs.value is not None and low_load:
             obs = Observation(timestamp=ts, value=None, quality="missing")  # gate
         result[metric] = obs

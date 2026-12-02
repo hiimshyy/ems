@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from ems_ai import tram_tong_map  # noqa: E402
 from ems_ai.tram_tong_l1_adapter import (  # noqa: E402
     observations_from_snapshot,
     series_from_snapshots,
@@ -51,11 +52,48 @@ class L1AdapterTests(unittest.TestCase):
         self.assertIsNone(obs["frequency_hz"].value)
         self.assertEqual(obs["total_reactive_power_kvar"].quality, "invalid")
 
-    def test_rejected_frame_yields_missing(self):
-        # A gateway status / rejected frame has no parameters block.
+    def test_body_without_parameters_yields_missing(self):
+        # decode_worker's rejected records carry neither parameters nor
+        # received_at, so they cannot be mapped: callers pass accepted bodies.
+        rejected = {
+            "stage": "gateway_mapping",
+            "register_map_version": tram_tong_map.REGISTER_MAP_VERSION,
+            "issues": [{"code": tram_tong_map.GATEWAY_STATUS_FRAME, "field": None}],
+        }
+        with self.assertRaises(ValueError):
+            observations_from_snapshot(rejected, ["average_current_a"])
         body = {"received_at": BASE.isoformat().replace("+00:00", "Z"), "stage": "decode"}
         obs = observations_from_snapshot(body, ["average_current_a", "frequency_hz"])
         self.assertTrue(all(o.quality == "missing" and o.value is None for o in obs.values()))
+
+    def test_carried_word_after_loss_before_first_full_frame_is_estimated(self):
+        # tram_tong_map marks held words stale only once a full frame has
+        # anchored the cache; before that, a loss leaves them "carried".
+        current = {"ADDR": "1", "a22": 0x40A0, "a23": 0x0000}  # average_current_a = 5.0
+        frequency = {"ADDR": "1", "a56": 0x4248, "a57": 0x0000}  # frequency_hz = 50.0
+        first = tram_tong_map.map_frame(current, tram_tong_map.RegisterCache(),
+                                        raw_event_id="e1", received_at=BASE)
+        status_frame = dict.fromkeys(tram_tong_map.GATEWAY_STATUS_KEYS, "x")
+        reconnect = tram_tong_map.map_frame(status_frame, first.cache, raw_event_id="e2",
+                                            received_at=BASE + timedelta(seconds=1))
+        self.assertEqual(reconnect.error, tram_tong_map.GATEWAY_STATUS_FRAME)
+
+        def next_body(cache):
+            ts = BASE + timedelta(seconds=2)
+            mapped = tram_tong_map.map_frame(frequency, cache, raw_event_id="e3", received_at=ts)
+            return {**mapped.body, "received_at": ts.isoformat().replace("+00:00", "Z")}
+
+        metrics = ["average_current_a", "frequency_hz"]
+        without_loss = observations_from_snapshot(next_body(first.cache), metrics)
+        self.assertEqual(without_loss["average_current_a"].quality, "valid")
+        after_loss_body = next_body(reconnect.cache)
+        self.assertEqual(after_loss_body["snapshot"]["status"], tram_tong_map.SNAPSHOT_NO_FULL_FRAME)
+        self.assertEqual(after_loss_body["parameters"]["average_current_a"]["words"],
+                         tram_tong_map.WORDS_CARRIED)
+        after_loss = observations_from_snapshot(after_loss_body, metrics)
+        self.assertEqual(after_loss["average_current_a"].quality, "estimated")
+        self.assertEqual(after_loss["average_current_a"].value, 5.0)
+        self.assertEqual(after_loss["frequency_hz"].quality, "valid")  # in this message
 
     def test_power_factor_gated_at_low_load(self):
         high = _snapshot(BASE, {
