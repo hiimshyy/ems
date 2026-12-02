@@ -6,6 +6,7 @@ middle) must reproduce exactly what ``analyze_metric`` produces in batch on the
 same input, including gap resets and PF load-gating.
 """
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
 import unittest
@@ -13,6 +14,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from ems_ai.anomaly import Observation  # noqa: E402
 from ems_ai.tramtong_anomaly import (  # noqa: E402
     BASELINE_METRICS,
     analyze_metric,
@@ -67,6 +69,21 @@ class IncrementalMatchesBatchTests(unittest.TestCase):
             statuses_batch = [d.status for d in batch]
             statuses_incr = [d.status for d in incr]
             self.assertEqual(statuses_batch, statuses_incr, f"split at {split}")
+
+    def test_repeated_or_earlier_timestamp_raises(self):
+        # Batch turns equal timestamps into one duplicate_timestamp data_quality
+        # result; scoring both readings one by one would diverge from it.
+        start = datetime(2026, 10, 28, 9, 0, tzinfo=timezone.utc)
+        twins = [Observation(start, 5.0), Observation(start, 5.0)]
+        batch = analyze_metric(twins, "average_current_a")
+        self.assertEqual([d.status for d in batch], ["data_quality"])
+        state = IncrementalBaseline(config=_baseline_config(BASELINE_METRICS["average_current_a"]))
+        state.advance(twins[0])
+        for ts in (start, start - timedelta(seconds=1)):
+            with self.assertRaises(ValueError):
+                state.advance(Observation(ts, 5.0))
+        self.assertEqual(len(state.history), 1)
+        self.assertEqual(state.last_timestamp, start)
 
 
 if __name__ == "__main__":
