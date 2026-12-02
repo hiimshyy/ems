@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ems_ai.tramtong_anomaly import (  # noqa: E402
     GAP_RESET_SECONDS,
+    _fmt_detection,
     analyze_metric,
     read_all,
     split_on_gaps,
@@ -19,30 +20,40 @@ from ems_ai.tramtong_anomaly import (  # noqa: E402
 
 UTC = timezone.utc
 BASE = datetime(2026, 10, 28, 9, 0, tzinfo=UTC)
+MAX_ROWS = 100
 
 HEADER_TRUST = (
     "timestamp,delivery,trust,frame_type,seconds_since_full_frame,"
     "voltage_phase_a_v,frequency_hz,average_current_a,total_power_factor\n"
 )
 
+_WRITTEN: list[str] = []
+
+
+def tearDownModule():
+    # NamedTemporaryFile(delete=False) leaves each CSV behind; remove them all.
+    for name in _WRITTEN:
+        Path(name).unlink(missing_ok=True)
+
 
 def _write(rows: str, header: str = HEADER_TRUST) -> str:
     fh = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8")
+    _WRITTEN.append(fh.name)
     fh.write(header)
     fh.write(rows)
     fh.close()
     return fh.name
 
 
-def _row(ts: datetime, volt="220.0", freq="50.0", cur="5.0", pf="0.95") -> str:
+def _row(ts: datetime, volt="220.0", freq="50.0", cur="5.0", pf="0.95", trust="ok") -> str:
     stamp = ts.isoformat().replace("+00:00", "Z")
-    return f"{stamp},live,ok,delta,2.0,{volt},{freq},{cur},{pf}\n"
+    return f"{stamp},live,{trust},delta,2.0,{volt},{freq},{cur},{pf}\n"
 
 
 class TramTongAnomalyTests(unittest.TestCase):
     def test_empty_value_becomes_missing(self):
         path = _write(_row(BASE, cur=""))
-        series, _ = read_all(path, ["average_current_a"])
+        series, _ = read_all(path, ["average_current_a"], max_rows=MAX_ROWS)
         self.assertEqual(series["average_current_a"][0].quality, "missing")
         self.assertIsNone(series["average_current_a"][0].value)
 
@@ -50,7 +61,7 @@ class TramTongAnomalyTests(unittest.TestCase):
         rows = [_row(BASE + timedelta(seconds=i), freq="50.0") for i in range(4)]
         rows.append(_row(BASE + timedelta(seconds=4), freq="51.2"))  # above upper bound
         path = _write("".join(rows))
-        series, _ = read_all(path, ["frequency_hz"])
+        series, _ = read_all(path, ["frequency_hz"], max_rows=MAX_ROWS)
         dets = analyze_metric(series["frequency_hz"], "frequency_hz")
         flagged = next(d for d in dets if d.status == "anomaly")
         self.assertEqual(flagged.event_type, "threshold_high")
@@ -60,7 +71,7 @@ class TramTongAnomalyTests(unittest.TestCase):
         rows = [_row(BASE + timedelta(seconds=i), cur="5.0") for i in range(39)]
         rows.append(_row(BASE + timedelta(seconds=39), cur="50.0"))  # 10x spike
         path = _write("".join(rows))
-        series, _ = read_all(path, ["average_current_a"])
+        series, _ = read_all(path, ["average_current_a"], max_rows=MAX_ROWS)
         dets = analyze_metric(series["average_current_a"], "average_current_a")
         self.assertEqual(dets[-1].status, "anomaly")
         self.assertTrue(all(d.status != "anomaly" for d in dets[:39]))
@@ -69,14 +80,14 @@ class TramTongAnomalyTests(unittest.TestCase):
         header = "timestamp,voltage_phase_a_v,frequency_hz,average_current_a\n"
         stamp = BASE.isoformat().replace("+00:00", "Z")
         path = _write(f"{stamp},220.0,50.0,5.0\n", header=header)
-        series, context = read_all(path, ["frequency_hz"])
+        series, context = read_all(path, ["frequency_hz"], max_rows=MAX_ROWS)
         self.assertEqual(len(series["frequency_hz"]), 1)
         self.assertEqual(context, {})
 
     def test_power_factor_gated_at_low_load(self):
         # High current -> PF kept; near-zero current -> PF gated to missing.
         path = _write(_row(BASE, cur="5.0", pf="0.9") + _row(BASE + timedelta(seconds=1), cur="0.1", pf="-0.7"))
-        series, _ = read_all(path, ["total_power_factor"])
+        series, _ = read_all(path, ["total_power_factor"], max_rows=MAX_ROWS)
         pf = series["total_power_factor"]
         self.assertEqual(pf[0].quality, "valid")
         self.assertEqual(pf[1].quality, "missing")  # gated: load below PF_MIN_CURRENT_A
@@ -90,12 +101,54 @@ class TramTongAnomalyTests(unittest.TestCase):
         after_gap = BASE + timedelta(seconds=39, milliseconds=int(GAP_RESET_SECONDS * 1000) + 5000)
         rows.append(_row(after_gap, cur="5.0"))
         path = _write("".join(rows))
-        series, _ = read_all(path, ["average_current_a"])
+        series, _ = read_all(path, ["average_current_a"], max_rows=MAX_ROWS)
         segments = split_on_gaps(series["average_current_a"], GAP_RESET_SECONDS)
         self.assertEqual(len(segments), 2)
         self.assertEqual([len(s) for s in segments], [39, 1])
         dets = analyze_metric(series["average_current_a"], "average_current_a")
         self.assertEqual(dets[-1].status, "insufficient_data")
+
+    def test_untrusted_rows_become_estimated(self):
+        # The exporter marks rows whose carried words may be stale; scoring them
+        # could report a stale word as an operational anomaly.
+        rows = [_row(BASE, trust="no_full_frame_yet")]
+        rows += [_row(BASE + timedelta(seconds=i), cur="5.0") for i in range(1, 40)]
+        rows.append(_row(BASE + timedelta(seconds=40), cur="50.0", trust="after_gap"))
+        path = _write("".join(rows))
+        series, _ = read_all(path, ["average_current_a"], max_rows=MAX_ROWS)
+        cur = series["average_current_a"]
+        self.assertEqual(cur[0].quality, "estimated")
+        self.assertTrue(all(o.quality == "valid" for o in cur[1:40]))
+        self.assertEqual(cur[-1].quality, "estimated")
+        dets = analyze_metric(cur, "average_current_a")
+        self.assertEqual(dets[0].status, "data_quality")
+        self.assertEqual(dets[-1].status, "data_quality")  # not an anomaly
+
+    def test_read_all_stops_above_max_rows(self):
+        path = _write(_row(BASE) + _row(BASE + timedelta(seconds=1)))
+        series, _ = read_all(path, ["frequency_hz"], max_rows=2)
+        self.assertEqual(len(series["frequency_hz"]), 2)
+        for cap in (1, 0, True):
+            with self.assertRaises(ValueError):
+                read_all(path, ["frequency_hz"], max_rows=cap)
+
+    def test_report_line_holds_no_measured_value(self):
+        rows = [_row(BASE + timedelta(seconds=i), cur="5.0") for i in range(39)]
+        rows.append(_row(BASE + timedelta(seconds=39), freq="51.23", cur="57.5"))
+        path = _write("".join(rows))
+        series, _ = read_all(path, ["frequency_hz", "average_current_a"], max_rows=MAX_ROWS)
+        lines = {
+            metric: [_fmt_detection(d, metric) for d in analyze_metric(series[metric], metric)
+                     if d.status == "anomaly"]
+            for metric in ("frequency_hz", "average_current_a")
+        }
+        self.assertEqual([len(found) for found in lines.values()], [1, 1])
+        text = "\n".join(line for found in lines.values() for line in found)
+        for leak in ("51.23", "57.5", "value=", "median=", "bound="):
+            self.assertNotIn(leak, text)
+        # A threshold score is (value - bound) / scale, so only the baseline one shows.
+        self.assertNotIn("score=", lines["frequency_hz"][0])
+        self.assertIn("score=", lines["average_current_a"][0])
 
 
 if __name__ == "__main__":

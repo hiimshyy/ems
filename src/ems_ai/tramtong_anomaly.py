@@ -8,6 +8,10 @@ earlier valid readings on the same metric.
 
 Quality mapping from the trust-annotated CSV columns:
   - empty / non-finite value        -> missing   (data_quality, abstain)
+  - trust other than ``ok``          -> estimated (data_quality, abstain): the
+    exporter marks ``after_gap`` rows because carried words may be stale after
+    a suspected data loss, and ``no_full_frame_yet`` also hides any loss
+    before the first full frame
   - delivery/frame_type/ssf          -> kept as evidence, value still scored
 
 Engineering thresholds below are grid-tolerance and nameplate defaults, NOT
@@ -15,9 +19,13 @@ operator-approved plant limits. ponytail: hard bounds are placeholders; replace
 with operator sign-off before any plant use. Baseline (median/MAD) cutoffs are
 statistical, so they adapt to the data and need no engineering input.
 
+The report prints counts, timestamps, event types, severities and baseline
+scores, never measured values (AGENTS.md). ``--max-rows`` is required: a CSV
+with more data rows stops with an error.
+
 Usage:
-    python -m ems_ai.tramtong_anomaly data/tram-tong-20261028-29-overnight-trust.csv
-    python -m ems_ai.tramtong_anomaly data/tram-tong-20261028-29-overnight.csv --max-report 20
+    python -m ems_ai.tramtong_anomaly data/tram-tong-20261028-29-overnight-trust.csv --max-rows 100000
+    python -m ems_ai.tramtong_anomaly data/tram-tong-20261028-29-overnight.csv --max-rows 100000 --max-report 20
 """
 from __future__ import annotations
 
@@ -141,15 +149,22 @@ def _to_value(raw: str | None) -> float | None:
     return value if isfinite(value) else None
 
 
-def read_all(path: str, metrics: list[str]) -> tuple[dict[str, list[Observation]], collections.Counter]:
+def read_all(
+    path: str, metrics: list[str], *, max_rows: int
+) -> tuple[dict[str, list[Observation]], collections.Counter]:
     """Read every requested metric in one file pass into causal Observations.
 
     Empty or non-finite values become ``missing`` so the detectors abstain
     rather than invent a number. ``total_power_factor`` is additionally gated to
     ``missing`` when ``average_current_a`` is below ``PF_MIN_CURRENT_A``, because
-    power factor is meaningless at near-zero load. The counter tallies
-    delivery/frame context when the trust columns are present.
+    power factor is meaningless at near-zero load. When the ``trust`` column is
+    present, values on rows whose trust is not ``ok`` become ``estimated``, so
+    the detectors report data_quality instead of scoring possibly stale words.
+    The counter tallies delivery/frame context when the trust columns are
+    present. A file with more than ``max_rows`` data rows stops with an error.
     """
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+        raise ValueError("max_rows must be a positive integer")
     series: dict[str, list[Observation]] = {m: [] for m in metrics}
     context: collections.Counter = collections.Counter()
     with open(path, encoding="utf-8-sig", newline="") as fh:
@@ -159,11 +174,15 @@ def read_all(path: str, metrics: list[str]) -> tuple[dict[str, list[Observation]
         if missing_cols:
             raise KeyError(f"metrics not in CSV columns: {missing_cols}")
         has_trust = "delivery" in fields
-        for row in reader:
+        has_trust_label = "trust" in fields
+        for count, row in enumerate(reader, start=1):
+            if count > max_rows:
+                raise ValueError(f"CSV holds more than max_rows={max_rows} data rows")
             ts = _parse_ts(row["timestamp"])
             if has_trust:
                 context[f"delivery={row.get('delivery')}"] += 1
                 context[f"frame={row.get('frame_type')}"] += 1
+            untrusted = has_trust_label and row.get("trust") != "ok"
             current = _to_value(row.get(PF_GATE_ON)) if PF_GATE_ON in fields else None
             for metric in metrics:
                 value = _to_value(row.get(metric))
@@ -171,6 +190,8 @@ def read_all(path: str, metrics: list[str]) -> tuple[dict[str, list[Observation]
                         and (current is None or current < PF_MIN_CURRENT_A)):
                     value = None  # gate: load too low for power factor to mean anything
                 quality = "valid" if value is not None else "missing"
+                if quality == "valid" and untrusted:
+                    quality = "estimated"  # exporter: carried words may be stale
                 series[metric].append(Observation(timestamp=ts, value=value, quality=quality))
     return series, context
 
@@ -217,24 +238,20 @@ def summarize(detections):
 
 
 def _fmt_detection(d, metric):
-    ev = d.evidence
+    # No measured value is printed (AGENTS.md). A threshold score is
+    # (value - bound) / scale with constants from this module, so it would give
+    # the value back; only baseline scores, against an unprinted median, show.
     bits = [f"{d.timestamp.isoformat()}", metric, d.event_type, f"sev={d.severity}"]
-    if d.score is not None:
+    if d.score is not None and d.event_type == "baseline_deviation":
         bits.append(f"score={d.score:.2f}")
-    if "value" in ev:
-        bits.append(f"value={ev['value']}")
-    if "baseline_median" in ev:
-        bits.append(f"median={ev['baseline_median']:.4g}")
-    if "bound" in ev and ev["bound"] is not None:
-        bits.append(f"bound={ev['bound']}")
     return "  " + " ".join(bits)
 
 
-def run(path, max_report):
+def run(path, max_report, max_rows):
     metrics = list(THRESHOLD_RULES) + [m for m in BASELINE_METRICS if m not in THRESHOLD_RULES]
     total = collections.Counter()
     print(f"# Tram Tong anomaly report\nsource: {path}\n")
-    series, context = read_all(path, metrics)
+    series, context = read_all(path, metrics, max_rows=max_rows)
     if context:
         print("delivery/frame context:", dict(context), "\n")
     for metric in metrics:
@@ -261,8 +278,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Anomaly detection for Tram Tong Dien CSV")
     parser.add_argument("path", help="CSV path (trust-annotated or plain)")
     parser.add_argument("--max-report", type=int, default=10, help="top anomalies to print per metric")
+    parser.add_argument("--max-rows", type=int, required=True,
+                        help="stop with an error when the CSV holds more data rows than this")
     args = parser.parse_args(argv)
-    return run(args.path, args.max_report)
+    return run(args.path, args.max_report, args.max_rows)
 
 
 if __name__ == "__main__":

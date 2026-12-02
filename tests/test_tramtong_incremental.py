@@ -23,6 +23,7 @@ from ems_ai.tramtong_incremental import IncrementalBaseline  # noqa: E402
 
 
 DATA = Path(__file__).resolve().parents[1] / "data" / "tram-tong-20261028-29-overnight-trust.csv"
+MAX_ROWS = 100_000
 
 
 def _incremental(observations, config, split_at):
@@ -40,7 +41,7 @@ class IncrementalMatchesBatchTests(unittest.TestCase):
     @unittest.skipUnless(DATA.exists(), f"real data not present: {DATA}")
     def test_incremental_equals_batch_on_real_data(self):
         metrics = ["average_current_a", "total_power_factor"]
-        series, _ = read_all(str(DATA), metrics)
+        series, _ = read_all(str(DATA), metrics, max_rows=MAX_ROWS)
         for metric in metrics:
             observations = series[metric]
             batch = analyze_metric(observations, metric)
@@ -56,7 +57,7 @@ class IncrementalMatchesBatchTests(unittest.TestCase):
     @unittest.skipUnless(DATA.exists(), f"real data not present: {DATA}")
     def test_save_restore_at_every_quarter_still_matches(self):
         # A worker may persist at any point; try several split points on one metric.
-        series, _ = read_all(str(DATA), ["average_current_a"])
+        series, _ = read_all(str(DATA), ["average_current_a"], max_rows=MAX_ROWS)
         observations = series["average_current_a"]
         batch = analyze_metric(observations, "average_current_a")
         config = _baseline_config(BASELINE_METRICS["average_current_a"])

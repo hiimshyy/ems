@@ -1,13 +1,16 @@
 """Profile the trust-annotated tram-tong overnight CSV before choosing anomaly thresholds.
 
 Stdlib only, matches project policy. Reports: row count, timespan, sample cadence,
-trust/delivery/frame_type distribution, and per-metric robust center/scale (median, MAD)
-plus min/max so thresholds can be set from the data, not guessed.
+trust/delivery/frame_type distribution, and the number of numeric cells per metric.
+Measured values, and statistics of them such as median, MAD, min, max or mean,
+are never printed (AGENTS.md). ``--max-rows`` is required: a CSV with more data
+rows stops with an error.
 
-Usage: python scripts/profile_tramtong.py data/tram-tong-20261028-29-overnight-trust.csv
+Usage: python scripts/profile_tramtong.py data/tram-tong-20261028-29-overnight-trust.csv --max-rows 100000
 """
 from __future__ import annotations
 
+import argparse
 import collections
 import csv
 import statistics
@@ -28,7 +31,9 @@ def robust(values: list[float]) -> tuple[float, float, float, float, float]:
     return center, 1.4826 * mad, min(values), max(values), statistics.mean(values)
 
 
-def main(path: str) -> int:
+def main(path: str, max_rows: int) -> int:
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+        raise ValueError("max_rows must be a positive integer")
     n = 0
     first = last = None
     delivery = collections.Counter()
@@ -37,16 +42,16 @@ def main(path: str) -> int:
     intervals_ms: list[float] = []
     prev_ts: datetime | None = None
     metric_cols: list[str] = []
-    samples: dict[str, list[float]] = {}
+    numeric = collections.Counter()
 
     with open(path, encoding="utf-8-sig") as fh:
         reader = csv.DictReader(fh)
         fields = reader.fieldnames or []
         metric_cols = [c for c in fields if c not in TRUST_COLS and c != "timestamp"]
-        for c in metric_cols:
-            samples[c] = []
         for row in reader:
             n += 1
+            if n > max_rows:
+                raise ValueError(f"CSV holds more than max_rows={max_rows} data rows")
             ts = parse_ts(row["timestamp"])
             if first is None:
                 first = ts
@@ -62,9 +67,10 @@ def main(path: str) -> int:
                 frame_type[row["frame_type"]] += 1
             for c in metric_cols:
                 try:
-                    samples[c].append(float(row[c]))
+                    float(row[c])
                 except (TypeError, ValueError):
-                    pass
+                    continue
+                numeric[c] += 1
 
     print(f"rows: {n}")
     print(f"first: {first}")
@@ -79,16 +85,16 @@ def main(path: str) -> int:
     print(f"delivery: {dict(delivery)}")
     print(f"trust: {dict(trust)}")
     print(f"frame_type: {dict(frame_type)}")
-    print("--- metric robust stats (median | scaledMAD | min | max | mean) ---")
+    print("--- numeric cells per metric (measured values are not printed) ---")
     for c in metric_cols:
-        vals = samples[c]
-        if not vals:
-            print(f"{c}: no numeric values")
-            continue
-        center, scale, lo, hi, mean = robust(vals)
-        print(f"{c}: {center:.4g} | {scale:.4g} | {lo:.4g} | {hi:.4g} | {mean:.4g}")
+        print(f"{c}: {numeric[c]}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "data/tram-tong-20261028-29-overnight-trust.csv"))
+    parser = argparse.ArgumentParser(description="Profile a tram-tong CSV without printing measured values")
+    parser.add_argument("path", nargs="?", default="data/tram-tong-20261028-29-overnight-trust.csv")
+    parser.add_argument("--max-rows", type=int, required=True,
+                        help="stop with an error when the CSV holds more data rows than this")
+    args = parser.parse_args()
+    sys.exit(main(args.path, args.max_rows))
