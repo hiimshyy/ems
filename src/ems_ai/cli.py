@@ -243,6 +243,21 @@ def build_parser() -> argparse.ArgumentParser:
     tramtong.add_argument("--max-previous-lines", type=int)
     tramtong.add_argument("--db", type=Path, help="ledger whose outbox stages the events")
 
+    fa = commands.add_parser(
+        "tramtong-fa-report",
+        help="false-alarm report for a Tram Tong CSV: tags, per-day counts, review metrics (no values)",
+    )
+    fa.add_argument("--csv", type=Path, required=True)
+    fa.add_argument("--config", type=Path, required=True)
+    fa.add_argument("--max-rows", type=int, required=True)
+    fa.add_argument("--out-dir", type=Path, required=True)
+    fa.add_argument("--min-day-coverage-hours", type=float, required=True,
+                    help="a local day counts as full with at least this many hours of usable buckets")
+    fa.add_argument("--pipeline-version", help="40-hex commit; default is git HEAD of the current directory")
+    fa.add_argument("--with-v0", action="store_true", help="also run the v0 row detector as the comparison baseline")
+    fa.add_argument("--reviews", type=Path, help="operator labels, one JSON object per line")
+    fa.add_argument("--max-review-lines", type=int)
+
     model = commands.add_parser("model", help="show a stored forecast evaluation model card")
     model.add_argument("--db", type=Path, required=True)
     model.add_argument("--id", required=True)
@@ -610,6 +625,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .tramtong_pipeline import run_cli
 
         return run_cli(args, parser)
+
+    if args.command == "tramtong-fa-report":
+        from .fa_report import run_cli as run_fa_report
+
+        return run_fa_report(args, parser)
 
     if args.command == "model":
         if not args.db.is_file():

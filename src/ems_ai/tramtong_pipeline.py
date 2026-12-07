@@ -191,5 +191,7 @@ def run_cli(args, parser) -> int:
 
 
 def default_tags_fn() -> TagsFn | None:
-    """Hook for the false-alarm tags (stage S7); None until that module is wired in."""
-    return None
+    """The false-alarm context tags (T1..T8) written into each event."""
+    from .tramtong_tags import IncidentTagger
+
+    return IncidentTagger()
