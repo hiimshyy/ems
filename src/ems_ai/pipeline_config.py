@@ -260,14 +260,60 @@ class DetectorConfig:
 
 
 @dataclass(frozen=True)
+class GroupingConfig:
+    """Stage S5 parameters and the stream identity written into every event.
+
+    episode_gap_seconds   anomalies of one metric closer than this form one episode
+    incident_gap_seconds  episodes of different metrics closer than this form one incident
+    report_min_severity   incidents below it stay out of the event file (kept as ``watch``)
+    ruleset_id            names this grouping rule set inside every ``event_key``
+    """
+
+    source_id: str
+    meter_id: str
+    utility: str
+    ruleset_id: str
+    episode_gap_seconds: float
+    incident_gap_seconds: float
+    report_min_severity: str
+
+    FIELDS = ("source_id", "meter_id", "utility", "ruleset_id", "episode_gap_seconds",
+              "incident_gap_seconds", "report_min_severity")
+
+    def __post_init__(self) -> None:
+        if self.report_min_severity not in SEVERITIES:
+            raise ConfigError(f"grouping.report_min_severity must be one of {SEVERITIES}")
+        if self.utility not in ("electric", "water", "gas"):
+            raise ConfigError("grouping.utility must be electric, water or gas")
+        for name in ("episode_gap_seconds", "incident_gap_seconds"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value < 0:
+                raise ConfigError(f"grouping.{name} must be a finite number >= 0")
+
+    @classmethod
+    def from_mapping(cls, body: Any) -> "GroupingConfig":
+        data = _section(body, "grouping", cls.FIELDS)
+        return cls(
+            source_id=_text(data, "source_id", "grouping"),
+            meter_id=_text(data, "meter_id", "grouping"),
+            utility=_text(data, "utility", "grouping"),
+            ruleset_id=_text(data, "ruleset_id", "grouping"),
+            episode_gap_seconds=_number(data, "episode_gap_seconds", "grouping", positive=False),
+            incident_gap_seconds=_number(data, "incident_gap_seconds", "grouping", positive=False),
+            report_min_severity=_text(data, "report_min_severity", "grouping"),
+        )
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
     config_id: str
     cleaning: CleaningConfig
     buckets: BucketConfig
     detector: DetectorConfig
+    grouping: GroupingConfig
     sha256: str
 
-    TOP_LEVEL = ("config_id", "cleaning", "buckets", "detector")
+    TOP_LEVEL = ("config_id", "cleaning", "buckets", "detector", "grouping")
 
 
 def canonical_json(body: Mapping[str, Any]) -> str:
@@ -282,6 +328,7 @@ def parse_pipeline_config(body: Any) -> PipelineConfig:
         cleaning=CleaningConfig.from_mapping(data["cleaning"]),
         buckets=BucketConfig.from_mapping(data["buckets"]),
         detector=DetectorConfig.from_mapping(data["detector"]),
+        grouping=GroupingConfig.from_mapping(data["grouping"]),
         sha256=sha256(canonical_json(body).encode("utf-8")).hexdigest(),
     )
 
