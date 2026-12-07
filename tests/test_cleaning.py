@@ -57,6 +57,10 @@ DETECTOR = {
     "min_scale_relative": 0.05, "flatline_metrics": [], "flatline_seconds": 600.0,
     "flatline_severity": "medium",
 }
+GROUPING = {
+    "source_id": "S", "meter_id": "m", "utility": "electric", "ruleset_id": "r",
+    "episode_gap_seconds": 3600, "incident_gap_seconds": 3600, "report_min_severity": "medium",
+}
 METRICS = ["average_current_a", "total_power_factor", "total_active_power_kw",
            "active_energy_import_kwh"]
 
@@ -83,8 +87,8 @@ class ConfigTests(unittest.TestCase):
                 CleaningConfig.from_mapping({**CLEANING, key: bad})
 
     def test_pipeline_config_hash_is_stable_and_key_order_free(self):
-        a = parse_pipeline_config({"config_id": "x", "cleaning": CLEANING, "buckets": BUCKETS, "detector": DETECTOR})
-        b = parse_pipeline_config({"buckets": BUCKETS, "detector": DETECTOR, "cleaning": dict(reversed(list(CLEANING.items()))), "config_id": "x"})
+        a = parse_pipeline_config({"config_id": "x", "cleaning": CLEANING, "buckets": BUCKETS, "detector": DETECTOR, "grouping": GROUPING})
+        b = parse_pipeline_config({"buckets": BUCKETS, "detector": DETECTOR, "grouping": GROUPING, "cleaning": dict(reversed(list(CLEANING.items()))), "config_id": "x"})
         self.assertEqual(a.sha256, b.sha256)
         self.assertEqual(len(a.sha256), 64)
         with self.assertRaises(ConfigError):
