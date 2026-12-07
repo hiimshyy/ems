@@ -140,13 +140,24 @@ def run_csv_pipeline(
     )
 
 
+def schema_problems(result: PipelineResult) -> list[str]:
+    """Violations of ``ems-event-v1`` / ``ems-dq-event-v1`` in the generated records (empty = valid)."""
+    from .schema_check import load_schema, validate
+
+    docs = Path(__file__).resolve().parents[2] / "docs"
+    event_schema = load_schema(docs / "ems-event-v1.schema.json")
+    dq_schema = load_schema(docs / "ems-dq-event-v1.schema.json")
+    problems = [e for event in result.events for e in validate(event, event_schema)]
+    problems += [e for event in result.dq_events for e in validate(event, dq_schema)]
+    return problems
+
+
 def run_cli(args, parser) -> int:
     """``ems-ai tramtong-events``: write events and data-quality events, optionally stage them."""
     import json
 
     from .delivery_outbox import queue_events
     from .pipeline_config import ConfigError, load_pipeline_config
-    from .schema_check import load_schema, validate
     from .storage import SQLiteLedger
     from .tramtong_events import write_jsonl
 
@@ -165,11 +176,7 @@ def run_cli(args, parser) -> int:
             tags_fn=default_tags_fn())
     except (ConfigError, ValueError, KeyError, RuntimeError) as exc:
         parser.error(str(exc))
-    docs = Path(__file__).resolve().parents[2] / "docs"
-    event_schema = load_schema(docs / "ems-event-v1.schema.json")
-    dq_schema = load_schema(docs / "ems-dq-event-v1.schema.json")
-    problems = [e for event in result.events for e in validate(event, event_schema)]
-    problems += [e for event in result.dq_events for e in validate(event, dq_schema)]
+    problems = schema_problems(result)
     if problems:
         parser.error(f"generated records violate their schema, nothing written: {problems[:3]}")
     args.out_dir.mkdir(parents=True, exist_ok=True)

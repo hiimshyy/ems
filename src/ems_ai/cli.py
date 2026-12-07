@@ -258,6 +258,21 @@ def build_parser() -> argparse.ArgumentParser:
     fa.add_argument("--reviews", type=Path, help="operator labels, one JSON object per line")
     fa.add_argument("--max-review-lines", type=int)
 
+    base = commands.add_parser(
+        "baseline-run",
+        help="one run from a Tram Tong snapshot CSV to events, dq events, fa report and manifest.json",
+    )
+    base.add_argument("--csv", type=Path, required=True)
+    base.add_argument("--config", type=Path, required=True)
+    base.add_argument("--max-rows", type=int, required=True)
+    base.add_argument("--max-events", type=int, required=True)
+    base.add_argument("--out-dir", type=Path, required=True, help="must not exist or must be empty")
+    base.add_argument("--min-day-coverage-hours", type=float, required=True)
+    base.add_argument("--pipeline-version", help="40-hex commit; default is git HEAD of the current directory")
+    base.add_argument("--with-v0", action="store_true")
+    base.add_argument("--reviews", type=Path)
+    base.add_argument("--max-review-lines", type=int)
+
     model = commands.add_parser("model", help="show a stored forecast evaluation model card")
     model.add_argument("--db", type=Path, required=True)
     model.add_argument("--id", required=True)
@@ -630,6 +645,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .fa_report import run_cli as run_fa_report
 
         return run_fa_report(args, parser)
+
+    if args.command == "baseline-run":
+        import sys
+
+        from .baseline_run import run_cli as run_baseline
+
+        args.raw_argv = list(argv) if argv is not None else sys.argv[1:]
+        return run_baseline(args, parser)
 
     if args.command == "model":
         if not args.db.is_file():

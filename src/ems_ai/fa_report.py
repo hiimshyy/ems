@@ -312,6 +312,18 @@ def render_markdown(report: Mapping[str, object]) -> str:
     return "\n".join(lines)
 
 
+def write_report_files(report: Mapping[str, object], out_dir: str | Path) -> dict[str, str]:
+    """Write ``fa_report.json`` and ``fa_report.md`` (never over an existing file); return their SHA-256."""
+    from hashlib import sha256
+
+    body = (json.dumps(report, sort_keys=True, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    text = render_markdown(report).encode("utf-8")
+    for name, data in (("fa_report.json", body), ("fa_report.md", text)):
+        with open(Path(out_dir) / name, "xb") as handle:
+            handle.write(data)
+    return {"fa_report.json": sha256(body).hexdigest(), "fa_report.md": sha256(text).hexdigest()}
+
+
 def run_cli(args, parser) -> int:
     """``ems-ai tramtong-fa-report``: write ``fa_report.json`` and ``fa_report.md``."""
     from hashlib import sha256
@@ -340,15 +352,11 @@ def run_cli(args, parser) -> int:
     report = build_fa_report(result, min_day_coverage_hours=args.min_day_coverage_hours, v0=v0,
                              reviews=reviews, tags_by_key=tags_by_key, pipeline_version=version)
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    body = json.dumps(report, sort_keys=True, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     try:
-        with open(args.out_dir / "fa_report.json", "x", encoding="utf-8", newline="\n") as handle:
-            handle.write(body)
-        with open(args.out_dir / "fa_report.md", "x", encoding="utf-8", newline="\n") as handle:
-            handle.write(render_markdown(report))
+        hashes = write_report_files(report, args.out_dir)
     except FileExistsError as exc:
         parser.error(f"refusing to overwrite {exc.filename}")
-    print(json.dumps({"fa_report_sha256": sha256(body.encode("utf-8")).hexdigest(),
+    print(json.dumps({"fa_report_sha256": hashes["fa_report.json"],
                       "incidents_reportable": report["v1"]["incidents_reportable"],  # type: ignore[index]
                       "with_v0": v0 is not None, "reviewed": report["review"]["reviewed"]},  # type: ignore[index]
                      sort_keys=True))
