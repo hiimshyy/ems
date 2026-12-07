@@ -193,23 +193,60 @@ def split_on_gaps(observations: list[Observation], gap_seconds: float) -> list[l
     return segments
 
 
-def analyze_metric(observations, metric):
-    """Run the matching detector for one metric and return its detections.
+def detectors_for(metric):
+    """Detectors configured for a metric, threshold first.
+
+    Voltage metrics have both an engineering threshold rule and a baseline
+    entry. They used to run only the threshold rule, which left the baseline
+    configuration dead; now both run.
+    """
+    found = []
+    if metric in THRESHOLD_RULES:
+        found.append("threshold")
+    if metric in BASELINE_METRICS:
+        found.append("baseline")
+    return found
+
+
+def scan_plan(*, include_voltage_baseline=True):
+    """Ordered (metric, detector) pairs the runner scores.
+
+    ``include_voltage_baseline=False`` is the pre-fix v0 plan, kept only to
+    reproduce the counts measured before the configuration bug was fixed.
+    """
+    plan = [(metric, "threshold") for metric in THRESHOLD_RULES]
+    plan += [(metric, "baseline") for metric in BASELINE_METRICS
+             if include_voltage_baseline or metric not in THRESHOLD_RULES]
+    return plan
+
+
+def analyze_metric(observations, metric, detector=None):
+    """Run one detector for one metric and return its detections.
+
+    ``detector`` is ``"threshold"`` or ``"baseline"``. It may be omitted only for
+    a metric with exactly one detector; a voltage metric has two, so omitting
+    it raises ValueError instead of silently choosing one.
 
     Threshold rules are stateless per reading, so gaps are irrelevant. Baseline
     scoring carries history, so the series is split on long gaps and each
     segment scored independently.
     """
-    if metric in THRESHOLD_RULES:
+    available = detectors_for(metric)
+    if not available:
+        raise KeyError(f"no detector configured for metric {metric!r}")
+    if detector is None:
+        if len(available) > 1:
+            raise ValueError(f"metric {metric!r} has detectors {available}; pass detector=")
+        detector = available[0]
+    if detector not in available:
+        raise KeyError(f"metric {metric!r} has no {detector!r} detector")
+    if detector == "threshold":
         return detect_thresholds(observations, THRESHOLD_RULES[metric])
-    if metric in BASELINE_METRICS:
-        config = _baseline_config(BASELINE_METRICS[metric])
-        detections = []
-        for segment in split_on_gaps(observations, GAP_RESET_SECONDS):
-            detections.extend(detect_baseline_residuals(segment, config))
-        return detections
-    raise KeyError(f"no detector configured for metric {metric!r}")
-
+    config = _baseline_config(BASELINE_METRICS[metric])
+    detections = []
+    for segment in split_on_gaps(observations, GAP_RESET_SECONDS):
+        detections.extend(detect_baseline_residuals(segment, config))
+    return detections
 
 def summarize(detections):
     """Collapse a detection list into counts by status and severity."""
@@ -229,19 +266,19 @@ def _fmt_detection(d, metric):
 
 
 def run(path, max_report, max_rows):
-    metrics = list(THRESHOLD_RULES) + [m for m in BASELINE_METRICS if m not in THRESHOLD_RULES]
+    plan = scan_plan()
+    metrics = list(dict.fromkeys(metric for metric, _ in plan))
     total = collections.Counter()
     print(f"# Tram Tong anomaly report\nsource: {path}\n")
     series, context = read_all(path, metrics, max_rows=max_rows)
     if context:
         print("delivery/frame context:", dict(context), "\n")
-    for metric in metrics:
+    for metric, detector in plan:
         observations = series[metric]
-        detections = analyze_metric(observations, metric)
+        detections = analyze_metric(observations, metric, detector)
         status, severity = summarize(detections)
         total.update(status)
         anomalies = [d for d in detections if d.status == "anomaly"]
-        detector = "threshold" if metric in THRESHOLD_RULES else "baseline"
         print(f"## {metric} ({detector})")
         print(f"   rows={len(observations)} status={dict(status)} severity={dict(severity)}")
         if anomalies:
@@ -253,7 +290,6 @@ def run(path, max_report, max_rows):
         print()
     print("# totals by status:", dict(total))
     return 0
-
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Anomaly detection for Tram Tong Dien CSV")

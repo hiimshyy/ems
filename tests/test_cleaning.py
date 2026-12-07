@@ -49,6 +49,14 @@ BUCKETS = {
     "metrics": ["average_current_a"],
     "energy_counters": ["active_energy_import_kwh"],
 }
+DETECTOR = {
+    "detector_id": "bucket_robust_z", "model_version": "t-1", "metrics": ["average_current_a"],
+    "lookback_buckets": 96, "min_history_buckets": 24, "max_gap_buckets": 2,
+    "watch_score": 3.5, "medium_score": 6.0, "high_score": 10.0, "persist_buckets": 2,
+    "same_direction": True, "min_scale_absolute": {"average_current_a": 0.5},
+    "min_scale_relative": 0.05, "flatline_metrics": [], "flatline_seconds": 600.0,
+    "flatline_severity": "medium",
+}
 METRICS = ["average_current_a", "total_power_factor", "total_active_power_kw",
            "active_energy_import_kwh"]
 
@@ -75,8 +83,8 @@ class ConfigTests(unittest.TestCase):
                 CleaningConfig.from_mapping({**CLEANING, key: bad})
 
     def test_pipeline_config_hash_is_stable_and_key_order_free(self):
-        a = parse_pipeline_config({"config_id": "x", "cleaning": CLEANING, "buckets": BUCKETS})
-        b = parse_pipeline_config({"buckets": BUCKETS, "cleaning": dict(reversed(list(CLEANING.items()))), "config_id": "x"})
+        a = parse_pipeline_config({"config_id": "x", "cleaning": CLEANING, "buckets": BUCKETS, "detector": DETECTOR})
+        b = parse_pipeline_config({"buckets": BUCKETS, "detector": DETECTOR, "cleaning": dict(reversed(list(CLEANING.items()))), "config_id": "x"})
         self.assertEqual(a.sha256, b.sha256)
         self.assertEqual(len(a.sha256), 64)
         with self.assertRaises(ConfigError):

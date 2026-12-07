@@ -165,14 +165,109 @@ class BucketConfig:
         )
 
 
+SEVERITIES = ("low", "medium", "high")
+
+
+@dataclass(frozen=True)
+class DetectorConfig:
+    """Stage S4 parameters of the bucket robust z-score detector.
+
+    metrics                scored metrics (frozen registers are refused)
+    lookback_buckets       valid bucket means kept as the rolling baseline
+    min_history_buckets    fewer earlier valid buckets -> ``insufficient_data``
+    max_gap_buckets        a longer hole in the bucket index clears the baseline
+    watch_score            lowest robust z-score that counts (severity ``low``)
+    medium_score           score from which severity is ``medium``
+    high_score             score from which severity is ``high``
+    persist_buckets        consecutive flagged buckets needed before an anomaly is reported
+    same_direction         flagged buckets of a run must deviate the same way
+    min_scale_absolute     per metric floor of the robust scale, in the metric unit
+    min_scale_relative     floor of the robust scale as a share of |baseline median|
+    flatline_metrics       metrics checked for an unchanged register
+    flatline_seconds       an unchanged run at least this long is a ``flatline``
+    flatline_severity      severity given to a flatline
+    """
+
+    detector_id: str
+    model_version: str
+    metrics: tuple[str, ...]
+    lookback_buckets: int
+    min_history_buckets: int
+    max_gap_buckets: int
+    watch_score: float
+    medium_score: float
+    high_score: float
+    persist_buckets: int
+    same_direction: bool
+    min_scale_absolute: tuple[tuple[str, float], ...]
+    min_scale_relative: float
+    flatline_metrics: tuple[str, ...]
+    flatline_seconds: float
+    flatline_severity: str
+
+    FIELDS = ("detector_id", "model_version", "metrics", "lookback_buckets",
+              "min_history_buckets", "max_gap_buckets", "watch_score", "medium_score",
+              "high_score", "persist_buckets", "same_direction", "min_scale_absolute",
+              "min_scale_relative", "flatline_metrics", "flatline_seconds",
+              "flatline_severity")
+
+    def __post_init__(self) -> None:
+        if not self.metrics:
+            raise ConfigError("detector.metrics must not be empty")
+        if self.min_history_buckets < 3 or self.lookback_buckets < self.min_history_buckets:
+            raise ConfigError("detector needs lookback_buckets >= min_history_buckets >= 3")
+        if not 0 < self.watch_score <= self.medium_score < self.high_score:
+            raise ConfigError("detector needs 0 < watch_score <= medium_score < high_score")
+        floors = dict(self.min_scale_absolute)
+        missing = [m for m in self.metrics if m not in floors]
+        if missing:
+            raise ConfigError(f"detector.min_scale_absolute has no floor for: {missing}")
+        if any(not isfinite(v) or v <= 0 for v in floors.values()):
+            raise ConfigError("detector.min_scale_absolute floors must be positive")
+        unknown = [m for m in self.flatline_metrics if m not in self.metrics]
+        if unknown:
+            raise ConfigError(f"detector.flatline_metrics must be scored metrics: {unknown}")
+        if self.flatline_severity not in SEVERITIES:
+            raise ConfigError(f"detector.flatline_severity must be one of {SEVERITIES}")
+
+    @classmethod
+    def from_mapping(cls, body: Any) -> "DetectorConfig":
+        data = _section(body, "detector", cls.FIELDS)
+        floors = data["min_scale_absolute"]
+        if not isinstance(floors, Mapping) or not floors:
+            raise ConfigError("detector.min_scale_absolute must be a non-empty object")
+        for key, value in floors.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ConfigError(f"detector.min_scale_absolute.{key} must be a number")
+        return cls(
+            detector_id=_text(data, "detector_id", "detector"),
+            model_version=_text(data, "model_version", "detector"),
+            metrics=_texts(data, "metrics", "detector"),
+            lookback_buckets=_integer(data, "lookback_buckets", "detector"),
+            min_history_buckets=_integer(data, "min_history_buckets", "detector"),
+            max_gap_buckets=_integer(data, "max_gap_buckets", "detector"),
+            watch_score=_number(data, "watch_score", "detector"),
+            medium_score=_number(data, "medium_score", "detector"),
+            high_score=_number(data, "high_score", "detector"),
+            persist_buckets=_integer(data, "persist_buckets", "detector"),
+            same_direction=_boolean(data, "same_direction", "detector"),
+            min_scale_absolute=tuple(sorted((str(k), float(v)) for k, v in floors.items())),
+            min_scale_relative=_number(data, "min_scale_relative", "detector"),
+            flatline_metrics=_texts(data, "flatline_metrics", "detector"),
+            flatline_seconds=_number(data, "flatline_seconds", "detector"),
+            flatline_severity=_text(data, "flatline_severity", "detector"),
+        )
+
+
 @dataclass(frozen=True)
 class PipelineConfig:
     config_id: str
     cleaning: CleaningConfig
     buckets: BucketConfig
+    detector: DetectorConfig
     sha256: str
 
-    TOP_LEVEL = ("config_id", "cleaning", "buckets")
+    TOP_LEVEL = ("config_id", "cleaning", "buckets", "detector")
 
 
 def canonical_json(body: Mapping[str, Any]) -> str:
@@ -186,6 +281,7 @@ def parse_pipeline_config(body: Any) -> PipelineConfig:
         config_id=_text(data, "config_id", "config"),
         cleaning=CleaningConfig.from_mapping(data["cleaning"]),
         buckets=BucketConfig.from_mapping(data["buckets"]),
+        detector=DetectorConfig.from_mapping(data["detector"]),
         sha256=sha256(canonical_json(body).encode("utf-8")).hexdigest(),
     )
 

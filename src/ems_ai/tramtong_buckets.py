@@ -47,6 +47,7 @@ class MetricBucket:
     minimum: float | None
     maximum: float | None
     valid: bool
+    max_unchanged_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -93,13 +94,15 @@ class BucketBuilder:
         self._last_index: int | None = None
         # last valid counter reading: name -> (timestamp, value)
         self._counter_prev: dict[str, tuple[datetime, float]] = {}
+        # metric -> [value, run start, last valid timestamp] of the current unchanged run
+        self._runs: dict[str, list] = {}
 
     # -- accumulation -------------------------------------------------------
     def _new_open(self, index: int, ts: datetime) -> dict:
         return {
             "index": index,
             "n_rows": 0,
-            "acc": {m: [0, 0.0, None, None] for m in self.config.metrics},  # n, sum, min, max
+            "acc": {m: [0, 0.0, None, None, 0.0] for m in self.config.metrics},  # n, sum, min, max, unchanged s
             "flags": {"full": False, "backlog": False, "untrusted": False, "skew": 0},
             "energy": {c: {"sum": 0.0, "steps": 0, "reason": None} for c in self.config.energy_counters},
             "first_ts": ts,
@@ -131,6 +134,7 @@ class BucketBuilder:
             slot[1] += value
             slot[2] = value if slot[2] is None or value < slot[2] else slot[2]
             slot[3] = value if slot[3] is None or value > slot[3] else slot[3]
+            slot[4] = max(slot[4], self._unchanged_seconds(metric, value, row.timestamp))
         if row.flags & FLAG_FULL_FRAME:
             state["flags"]["full"] = True
         if row.flags & FLAG_BACKLOG:
@@ -142,6 +146,20 @@ class BucketBuilder:
         for counter in self.config.energy_counters:
             self._advance_counter(state, counter, row)
         return closed
+
+    def _unchanged_seconds(self, metric: str, value: float, ts: datetime) -> float:
+        """Length of the run of identical valid readings that ends at this one.
+
+        A silence longer than ``gap_seconds`` starts a new run: the register may
+        have changed unseen. Invalid or untrusted readings neither extend nor
+        break a run.
+        """
+        run = self._runs.get(metric)
+        if run is not None and run[0] == value and (ts - run[2]).total_seconds() <= self.cleaning.gap_seconds:
+            run[2] = ts
+            return (ts - run[1]).total_seconds()
+        self._runs[metric] = [value, ts, ts]
+        return 0.0
 
     def _advance_counter(self, state: dict, counter: str, row: CleanedRow) -> None:
         cleaned = row.values.get(counter)
@@ -170,13 +188,14 @@ class BucketBuilder:
         start = EPOCH + state["index"] * width
         metrics: dict[str, MetricBucket] = {}
         reference = self.config.reference_rows_per_bucket
-        for metric, (count, total, low, high) in state["acc"].items():
+        for metric, (count, total, low, high, unchanged) in state["acc"].items():
             enough = count / reference >= self.config.min_bucket_coverage
             metrics[metric] = MetricBucket(
                 n_valid=count,
                 mean=(total / count) if count else None,
                 minimum=low, maximum=high,
                 valid=enough,
+                max_unchanged_seconds=unchanged,
             )
         deltas: dict[str, float | None] = {}
         reasons: dict[str, str | None] = {}
@@ -210,6 +229,7 @@ class BucketBuilder:
             "last_index": self._last_index,
             "open": state,
             "counter_prev": {k: [_iso(v[0]), v[1]] for k, v in self._counter_prev.items()},
+            "runs": {k: [v[0], _iso(v[1]), _iso(v[2])] for k, v in self._runs.items()},
         }, separators=(",", ":"), allow_nan=False)
 
     @classmethod
@@ -227,6 +247,7 @@ class BucketBuilder:
                 raise ValueError("stored bucket state does not match the configured metrics")
             builder._open = state
         builder._counter_prev = {k: (_ts(v[0]), v[1]) for k, v in body["counter_prev"].items()}  # type: ignore[misc]
+        builder._runs = {k: [v[0], _ts(v[1]), _ts(v[2])] for k, v in body["runs"].items()}
         return builder
 
 

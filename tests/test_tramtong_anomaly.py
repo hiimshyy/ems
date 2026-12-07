@@ -10,10 +10,14 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ems_ai.tramtong_anomaly import (  # noqa: E402
+    BASELINE_METRICS,
     GAP_RESET_SECONDS,
+    THRESHOLD_RULES,
     _fmt_detection,
     analyze_metric,
+    detectors_for,
     read_all,
+    scan_plan,
     split_on_gaps,
 )
 
@@ -197,6 +201,40 @@ class BacklogGatingTests(unittest.TestCase):
         path = _write(f"{stamp},220.0,50.0,5.0\n", header=header)
         series, _ = read_all(path, ["average_current_a"], max_rows=MAX_ROWS)
         self.assertEqual(series["average_current_a"][0].quality, "valid")
+
+class VoltageBaselineWasDeadConfigTests(unittest.TestCase):
+    """BASELINE_METRICS declared the three voltages but nothing ever ran them."""
+
+    VOLTS = ("voltage_phase_a_v", "voltage_phase_b_v", "voltage_phase_c_v")
+
+    def test_every_declared_baseline_metric_is_in_the_scan_plan(self):
+        plan = scan_plan()
+        for metric in BASELINE_METRICS:
+            self.assertIn((metric, "baseline"), plan)
+        for metric in THRESHOLD_RULES:
+            self.assertIn((metric, "threshold"), plan)
+        self.assertEqual(len(plan), len(set(plan)))
+        for metric in self.VOLTS:
+            self.assertEqual(detectors_for(metric), ["threshold", "baseline"])
+
+    def test_pre_fix_plan_is_kept_only_for_reproducing_old_counts(self):
+        old = scan_plan(include_voltage_baseline=False)
+        self.assertEqual(len(old), len(THRESHOLD_RULES) + len(BASELINE_METRICS) - len(self.VOLTS))
+        self.assertFalse(any(m in self.VOLTS and d == "baseline" for m, d in old))
+
+    def test_a_metric_with_two_detectors_must_name_one(self):
+        rows = [_row(BASE + timedelta(seconds=i), volt="220.0") for i in range(39)]
+        rows.append(_row(BASE + timedelta(seconds=39), volt="240.0"))   # inside the +/-15 % band
+        path = _write("".join(rows))
+        series, _ = read_all(path, ["voltage_phase_a_v"], max_rows=MAX_ROWS)
+        with self.assertRaises(ValueError):
+            analyze_metric(series["voltage_phase_a_v"], "voltage_phase_a_v")
+        threshold = analyze_metric(series["voltage_phase_a_v"], "voltage_phase_a_v", "threshold")
+        baseline = analyze_metric(series["voltage_phase_a_v"], "voltage_phase_a_v", "baseline")
+        self.assertTrue(all(d.status != "anomaly" for d in threshold))   # why it stayed silent
+        self.assertEqual(baseline[-1].status, "anomaly")                 # the baseline sees it
+        with self.assertRaises(KeyError):
+            analyze_metric(series["voltage_phase_a_v"], "average_current_a", "threshold")
 
 
 if __name__ == "__main__":

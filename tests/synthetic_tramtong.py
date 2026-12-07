@@ -113,3 +113,34 @@ def write_csv(path: str | Path, rows: list[dict[str, str]]) -> str:
         writer.writeheader()
         writer.writerows(rows)
     return str(path)
+
+
+LOAD_COLUMNS = ("average_current_a", "total_active_power_kw", "total_apparent_power_kva")
+
+
+def inject_anomalies(rows: list[dict[str, str]], plan: list[tuple[str, int, int]]) -> list[dict[str, str]]:
+    """Return a copy of ``rows`` with synthetic anomalies; the input is not changed.
+
+    plan items are (kind, first_row, row_count), kind one of
+    ``spike`` (x4), ``step`` (x2.5), ``dip`` (x0.1), ``drop`` (to zero) and
+    ``flatline`` (every load column frozen at the value of the first row).
+    """
+    out = [dict(row) for row in rows]
+    for kind, first, count in plan:
+        frozen = {name: out[first][name] for name in LOAD_COLUMNS}
+        for i in range(first, first + count):
+            for name in LOAD_COLUMNS:
+                original = float(rows[i][name])
+                if kind == "spike":
+                    out[i][name] = f"{original * 4.0:.4f}"
+                elif kind == "step":
+                    out[i][name] = f"{original * 2.5:.4f}"
+                elif kind == "dip":
+                    out[i][name] = f"{original * 0.1:.4f}"
+                elif kind == "drop":
+                    out[i][name] = "0.0000"
+                elif kind == "flatline":
+                    out[i][name] = frozen[name]
+                else:
+                    raise ValueError(f"unknown injection kind {kind!r}")
+    return out
