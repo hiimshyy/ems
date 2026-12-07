@@ -33,7 +33,17 @@ from datetime import datetime
 from typing import Iterable, Mapping
 
 from .anomaly import Observation, Quality
-from .tramtong_anomaly import PF_GATE_METRIC, PF_GATE_ON, PF_MIN_CURRENT_A
+from .tramtong_anomaly import (
+    DELIVERY_BACKLOG,
+    PF_GATE_METRIC,
+    PF_GATE_ON,
+    PF_MIN_CURRENT_A,
+)
+
+# Same rule as scripts/export_tram_tong_csv.py: 10-second windows anchored at the
+# first L0 record; a window holding more than the declared count is a replay.
+BACKLOG_WINDOW_SECONDS = 10
+DELIVERY_LIVE = "live"
 
 
 # L1 snapshot provenance tags (from tram_tong_map) -> anomaly quality flags.
@@ -98,6 +108,7 @@ def observations_from_snapshot(
     carried_untrusted = (isinstance(snapshot, Mapping)
                          and snapshot.get("status") == "no_full_frame_yet"
                          and snapshot.get("suspected_loss") is not None)
+    replayed = body.get("delivery") == DELIVERY_BACKLOG
     metrics = list(metrics)
     gate_obs = _metric_observation(parameters.get(PF_GATE_ON), ts) if PF_GATE_ON in parameters else None
     low_load = gate_obs is None or gate_obs.value is None or gate_obs.value < PF_MIN_CURRENT_A
@@ -105,10 +116,45 @@ def observations_from_snapshot(
     result: dict[str, Observation] = {}
     for metric in metrics:
         obs = _metric_observation(parameters.get(metric), ts, carried_untrusted)
+        if replayed and obs.quality == "valid":
+            obs = Observation(timestamp=ts, value=obs.value, quality="estimated")
         if metric == PF_GATE_METRIC and obs.value is not None and low_load:
             obs = Observation(timestamp=ts, value=None, quality="missing")  # gate
         result[metric] = obs
     return result
+
+
+def annotate_delivery(
+    bodies: Iterable[Mapping[str, object]],
+    l0_received_at: Iterable[datetime],
+    *,
+    window_messages: int,
+) -> list[dict[str, object]]:
+    """Add ``delivery`` (``live`` or ``backlog_suspected``) to accepted L1 bodies.
+
+    ``l0_received_at`` must hold the receive time of every L0 record of the
+    capture (the exporter counts all records, not only accepted frames), and
+    ``window_messages`` is the declared threshold. The input bodies are not
+    modified. ``observations_from_snapshot`` then maps replayed bodies to
+    ``estimated`` so they are never scored or kept as baseline history.
+    """
+    if isinstance(window_messages, bool) or not isinstance(window_messages, int) or window_messages < 1:
+        raise ValueError("window_messages must be a positive integer")
+    times = list(l0_received_at)
+    if not times:
+        raise ValueError("l0_received_at must not be empty")
+    start = times[0]
+    counts: dict[int, int] = {}
+    for stamp in times:
+        index = int((stamp - start).total_seconds() // BACKLOG_WINDOW_SECONDS)
+        counts[index] = counts.get(index, 0) + 1
+    replay = {index for index, count in counts.items() if count > window_messages}
+    annotated: list[dict[str, object]] = []
+    for body in bodies:
+        index = int((_parse_received_at(body) - start).total_seconds() // BACKLOG_WINDOW_SECONDS)
+        label = DELIVERY_BACKLOG if index in replay else DELIVERY_LIVE
+        annotated.append({**body, "delivery": label})
+    return annotated
 
 
 def series_from_snapshots(

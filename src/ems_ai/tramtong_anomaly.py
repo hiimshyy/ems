@@ -12,7 +12,9 @@ Quality mapping from the trust-annotated CSV columns:
     exporter marks ``after_gap`` rows because carried words may be stale after
     a suspected data loss, and ``no_full_frame_yet`` also hides any loss
     before the first full frame
-  - delivery/frame_type/ssf          -> kept as evidence, value still scored
+  - delivery ``backlog_suspected``   -> estimated (data_quality, abstain): the
+    broker replayed its queue, so the timestamp is the delivery time
+  - frame_type/ssf                   -> kept as evidence, value still scored
 
 Engineering thresholds below are grid-tolerance and nameplate defaults, NOT
 operator-approved plant limits. ponytail: hard bounds are placeholders; replace
@@ -48,6 +50,7 @@ from .anomaly import (
 
 # Trust-file columns that are not measurements. The plain CSV lacks these.
 TRUST_COLS = ("delivery", "trust", "frame_type", "seconds_since_full_frame")
+DELIVERY_BACKLOG = "backlog_suspected"
 
 # Model version strings travel into every detection for traceability.
 THRESHOLD_VERSION = "tramtong-threshold-draft-1"
@@ -150,7 +153,7 @@ def _to_value(raw: str | None) -> float | None:
 
 
 def read_all(
-    path: str, metrics: list[str], *, max_rows: int
+    path: str, metrics: list[str], *, max_rows: int, exclude_backlog: bool = True
 ) -> tuple[dict[str, list[Observation]], collections.Counter]:
     """Read every requested metric in one file pass into causal Observations.
 
@@ -160,6 +163,10 @@ def read_all(
     power factor is meaningless at near-zero load. When the ``trust`` column is
     present, values on rows whose trust is not ``ok`` become ``estimated``, so
     the detectors report data_quality instead of scoring possibly stale words.
+    The same holds for rows with ``delivery=backlog_suspected`` unless
+    ``exclude_backlog`` is False (only for reproducing the pre-gating v0 counts):
+    a replayed broker queue carries delivery times, not measurement times, so
+    those rows are never scored and never enter the baseline history.
     The counter tallies delivery/frame context when the trust columns are
     present. A file with more than ``max_rows`` data rows stops with an error.
     """
@@ -183,6 +190,8 @@ def read_all(
                 context[f"delivery={row.get('delivery')}"] += 1
                 context[f"frame={row.get('frame_type')}"] += 1
             untrusted = has_trust_label and row.get("trust") != "ok"
+            replayed = (exclude_backlog and has_trust
+                        and row.get("delivery") == DELIVERY_BACKLOG)
             current = _to_value(row.get(PF_GATE_ON)) if PF_GATE_ON in fields else None
             for metric in metrics:
                 value = _to_value(row.get(metric))
@@ -190,8 +199,10 @@ def read_all(
                         and (current is None or current < PF_MIN_CURRENT_A)):
                     value = None  # gate: load too low for power factor to mean anything
                 quality = "valid" if value is not None else "missing"
-                if quality == "valid" and untrusted:
-                    quality = "estimated"  # exporter: carried words may be stale
+                if quality == "valid" and (untrusted or replayed):
+                    # exporter: carried words may be stale, or the broker queue was
+                    # replayed so the timestamp is the delivery time (reason backlog_replay)
+                    quality = "estimated"
                 series[metric].append(Observation(timestamp=ts, value=value, quality=quality))
     return series, context
 

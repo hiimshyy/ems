@@ -45,9 +45,10 @@ def _write(rows: str, header: str = HEADER_TRUST) -> str:
     return fh.name
 
 
-def _row(ts: datetime, volt="220.0", freq="50.0", cur="5.0", pf="0.95", trust="ok") -> str:
+def _row(ts: datetime, volt="220.0", freq="50.0", cur="5.0", pf="0.95", trust="ok",
+         delivery="live") -> str:
     stamp = ts.isoformat().replace("+00:00", "Z")
-    return f"{stamp},live,{trust},delta,2.0,{volt},{freq},{cur},{pf}\n"
+    return f"{stamp},{delivery},{trust},delta,2.0,{volt},{freq},{cur},{pf}\n"
 
 
 class TramTongAnomalyTests(unittest.TestCase):
@@ -149,6 +150,53 @@ class TramTongAnomalyTests(unittest.TestCase):
         # A threshold score is (value - bound) / scale, so only the baseline one shows.
         self.assertNotIn("score=", lines["frequency_hz"][0])
         self.assertIn("score=", lines["average_current_a"][0])
+
+class BacklogGatingTests(unittest.TestCase):
+    """R3: a replayed broker queue is never scored and never feeds the baseline."""
+
+    METRIC = "average_current_a"
+
+    def _rows(self, with_backlog):
+        rows = [_row(BASE + timedelta(seconds=i), cur="5.0") for i in range(40)]
+        if with_backlog:
+            # Wild values delivered in a burst: the timestamps are delivery times.
+            rows += [_row(BASE + timedelta(seconds=40 + i / 100), cur=("90.0" if i % 2 else "0.4"),
+                          delivery="backlog_suspected") for i in range(20)]
+        rows += [_row(BASE + timedelta(seconds=41 + i), cur="5.0") for i in range(20)]
+        rows.append(_row(BASE + timedelta(seconds=61), cur="50.0"))  # a real live spike
+        return rows
+
+    def _detections(self, with_backlog, **kwargs):
+        path = _write("".join(self._rows(with_backlog)))
+        series, _ = read_all(path, [self.METRIC], max_rows=MAX_ROWS, **kwargs)
+        return series[self.METRIC], analyze_metric(series[self.METRIC], self.METRIC)
+
+    def test_backlog_rows_become_estimated_and_are_never_anomalies(self):
+        observations, detections = self._detections(True)
+        replayed = [(o, d) for o, d in zip(observations, detections) if 40 <= (o.timestamp - BASE).total_seconds() < 41
+                    and o.quality == "estimated"]
+        self.assertEqual(len(replayed), 20)
+        for _, detection in replayed:
+            self.assertEqual(detection.status, "data_quality")
+
+    def test_live_results_equal_the_series_without_the_replay(self):
+        with_obs, with_det = self._detections(True)
+        _, without_det = self._detections(False)
+        live_with = [d for o, d in zip(with_obs, with_det) if o.quality != "estimated"]
+        self.assertEqual([(d.timestamp, d.status, d.score) for d in live_with],
+                         [(d.timestamp, d.status, d.score) for d in without_det])
+        self.assertEqual(sum(d.status == "anomaly" for d in live_with), 1)  # the live spike only
+
+    def test_legacy_switch_scores_the_replay_again(self):
+        _, detections = self._detections(True, exclude_backlog=False)
+        self.assertGreater(sum(d.status == "anomaly" for d in detections), 1)
+
+    def test_plain_csv_without_delivery_column_is_unchanged(self):
+        header = "timestamp,voltage_phase_a_v,frequency_hz,average_current_a\n"
+        stamp = BASE.isoformat().replace("+00:00", "Z")
+        path = _write(f"{stamp},220.0,50.0,5.0\n", header=header)
+        series, _ = read_all(path, ["average_current_a"], max_rows=MAX_ROWS)
+        self.assertEqual(series["average_current_a"][0].quality, "valid")
 
 
 if __name__ == "__main__":
