@@ -42,6 +42,13 @@ CLEANING = {
     "counter_max_power_kw": 2000.0,
     "frozen_metrics": ["daily_max_active_power_kw"],
 }
+BUCKETS = {
+    "bucket_seconds": 900,
+    "reference_rows_per_bucket": 30,
+    "min_bucket_coverage": 0.5,
+    "metrics": ["average_current_a"],
+    "energy_counters": ["active_energy_import_kwh"],
+}
 METRICS = ["average_current_a", "total_power_factor", "total_active_power_kw",
            "active_energy_import_kwh"]
 
@@ -68,8 +75,8 @@ class ConfigTests(unittest.TestCase):
                 CleaningConfig.from_mapping({**CLEANING, key: bad})
 
     def test_pipeline_config_hash_is_stable_and_key_order_free(self):
-        a = parse_pipeline_config({"config_id": "x", "cleaning": CLEANING})
-        b = parse_pipeline_config({"cleaning": dict(reversed(list(CLEANING.items()))), "config_id": "x"})
+        a = parse_pipeline_config({"config_id": "x", "cleaning": CLEANING, "buckets": BUCKETS})
+        b = parse_pipeline_config({"buckets": BUCKETS, "cleaning": dict(reversed(list(CLEANING.items()))), "config_id": "x"})
         self.assertEqual(a.sha256, b.sha256)
         self.assertEqual(len(a.sha256), 64)
         with self.assertRaises(ConfigError):

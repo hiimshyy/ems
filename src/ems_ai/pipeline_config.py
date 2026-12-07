@@ -122,12 +122,57 @@ class CleaningConfig:
 
 
 @dataclass(frozen=True)
+class BucketConfig:
+    """Stage S3 parameters.
+
+    bucket_seconds            width of one UTC-aligned bucket (900 = the 15-minute plan)
+    reference_rows_per_bucket rows a full bucket would hold at the nominal cadence
+    min_bucket_coverage       share of the reference a metric needs to be valid
+    metrics                   metrics aggregated into every bucket
+    energy_counters           cumulative kWh counters turned into per-bucket deltas
+    """
+
+    bucket_seconds: int
+    reference_rows_per_bucket: int
+    min_bucket_coverage: float
+    metrics: tuple[str, ...]
+    energy_counters: tuple[str, ...]
+
+    FIELDS = ("bucket_seconds", "reference_rows_per_bucket", "min_bucket_coverage",
+              "metrics", "energy_counters")
+
+    def __post_init__(self) -> None:
+        for name in ("bucket_seconds", "reference_rows_per_bucket"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ConfigError(f"buckets.{name} must be a positive integer")
+        if (isinstance(self.min_bucket_coverage, bool)
+                or not isinstance(self.min_bucket_coverage, (int, float))
+                or not 0 < self.min_bucket_coverage <= 1):
+            raise ConfigError("buckets.min_bucket_coverage must be in (0, 1]")
+        if not self.metrics:
+            raise ConfigError("buckets.metrics must not be empty")
+
+    @classmethod
+    def from_mapping(cls, body: Any) -> "BucketConfig":
+        data = _section(body, "buckets", cls.FIELDS)
+        return cls(
+            bucket_seconds=_integer(data, "bucket_seconds", "buckets"),
+            reference_rows_per_bucket=_integer(data, "reference_rows_per_bucket", "buckets"),
+            min_bucket_coverage=_number(data, "min_bucket_coverage", "buckets"),
+            metrics=_texts(data, "metrics", "buckets"),
+            energy_counters=_texts(data, "energy_counters", "buckets"),
+        )
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
     config_id: str
     cleaning: CleaningConfig
+    buckets: BucketConfig
     sha256: str
 
-    TOP_LEVEL = ("config_id", "cleaning")
+    TOP_LEVEL = ("config_id", "cleaning", "buckets")
 
 
 def canonical_json(body: Mapping[str, Any]) -> str:
@@ -140,6 +185,7 @@ def parse_pipeline_config(body: Any) -> PipelineConfig:
     return PipelineConfig(
         config_id=_text(data, "config_id", "config"),
         cleaning=CleaningConfig.from_mapping(data["cleaning"]),
+        buckets=BucketConfig.from_mapping(data["buckets"]),
         sha256=sha256(canonical_json(body).encode("utf-8")).hexdigest(),
     )
 
