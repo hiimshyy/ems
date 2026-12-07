@@ -33,11 +33,11 @@ from __future__ import annotations
 
 import argparse
 import collections
-import csv
+import dataclasses
 import sys
-from datetime import datetime
-from math import isfinite
 
+from .cleaning import PF_GATE_ON, PF_METRIC, clean_csv
+from .pipeline_config import CleaningConfig
 from .anomaly import (
     BaselineConfig,
     Observation,
@@ -123,8 +123,20 @@ GAP_RESET_SECONDS = 60.0
 # makes it swing wildly and over-flag. Gate it to ``missing`` below this current
 # so the detector abstains instead of scoring meter noise.
 PF_MIN_CURRENT_A = 1.0
-PF_GATE_METRIC = "total_power_factor"
-PF_GATE_ON = "average_current_a"
+PF_GATE_METRIC = PF_METRIC
+
+# The v0 profile: what this runner always did, written as the explicit cleaning
+# configuration that ``cleaning.py`` requires. phase_sum_* and counter_max_* only
+# feed context tags and energy deltas, which v0 does not use.
+V0_CLEANING = CleaningConfig(
+    gap_seconds=GAP_RESET_SECONDS,
+    pf_min_current_a=PF_MIN_CURRENT_A,
+    exclude_backlog=True,
+    phase_sum_tolerance=0.01,
+    phase_sum_min_kw=0.3,
+    counter_max_power_kw=2000.0,
+    frozen_metrics=(),
+)
 
 
 def _baseline_config(min_scale: float) -> BaselineConfig:
@@ -140,72 +152,30 @@ def _baseline_config(min_scale: float) -> BaselineConfig:
     )
 
 
-def _parse_ts(text: str) -> datetime:
-    return datetime.fromisoformat(text.replace("Z", "+00:00"))
-
-
-def _to_value(raw: str | None) -> float | None:
-    try:
-        value = float(raw)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    return value if isfinite(value) else None
-
-
 def read_all(
     path: str, metrics: list[str], *, max_rows: int, exclude_backlog: bool = True
 ) -> tuple[dict[str, list[Observation]], collections.Counter]:
     """Read every requested metric in one file pass into causal Observations.
 
-    Empty or non-finite values become ``missing`` so the detectors abstain
-    rather than invent a number. ``total_power_factor`` is additionally gated to
-    ``missing`` when ``average_current_a`` is below ``PF_MIN_CURRENT_A``, because
-    power factor is meaningless at near-zero load. When the ``trust`` column is
-    present, values on rows whose trust is not ``ok`` become ``estimated``, so
-    the detectors report data_quality instead of scoring possibly stale words.
-    The same holds for rows with ``delivery=backlog_suspected`` unless
-    ``exclude_backlog`` is False (only for reproducing the pre-gating v0 counts):
-    a replayed broker queue carries delivery times, not measurement times, so
-    those rows are never scored and never enter the baseline history.
-    The counter tallies delivery/frame context when the trust columns are
-    present. A file with more than ``max_rows`` data rows stops with an error.
+    Quality decisions come from the shared cleaning stage (``cleaning.py``)
+    with the v0 profile ``V0_CLEANING``. Empty or non-finite values become
+    ``missing`` so the detectors abstain rather than invent a number.
+    ``total_power_factor`` is gated to ``missing`` when ``average_current_a`` is
+    below ``PF_MIN_CURRENT_A``, because power factor is meaningless at
+    near-zero load. When the ``trust`` column is present, values on rows whose
+    trust is not ``ok`` become ``estimated``, so the detectors report
+    data_quality instead of scoring possibly stale words. The same holds for
+    rows with ``delivery=backlog_suspected`` unless ``exclude_backlog`` is False
+    (only for reproducing the pre-gating v0 counts): a replayed broker queue
+    carries delivery times, not measurement times, so those rows are never
+    scored and never enter the baseline history. The counter tallies
+    delivery/frame context when the trust columns are present. A file with more
+    than ``max_rows`` data rows stops with an error. Rows keep file order:
+    equal or earlier timestamps are grouped later by ``analyze_metric``.
     """
-    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
-        raise ValueError("max_rows must be a positive integer")
-    series: dict[str, list[Observation]] = {m: [] for m in metrics}
-    context: collections.Counter = collections.Counter()
-    with open(path, encoding="utf-8-sig", newline="") as fh:
-        reader = csv.DictReader(fh)
-        fields = reader.fieldnames or []
-        missing_cols = [m for m in metrics if m not in fields]
-        if missing_cols:
-            raise KeyError(f"metrics not in CSV columns: {missing_cols}")
-        has_trust = "delivery" in fields
-        has_trust_label = "trust" in fields
-        for count, row in enumerate(reader, start=1):
-            if count > max_rows:
-                raise ValueError(f"CSV holds more than max_rows={max_rows} data rows")
-            ts = _parse_ts(row["timestamp"])
-            if has_trust:
-                context[f"delivery={row.get('delivery')}"] += 1
-                context[f"frame={row.get('frame_type')}"] += 1
-            untrusted = has_trust_label and row.get("trust") != "ok"
-            replayed = (exclude_backlog and has_trust
-                        and row.get("delivery") == DELIVERY_BACKLOG)
-            current = _to_value(row.get(PF_GATE_ON)) if PF_GATE_ON in fields else None
-            for metric in metrics:
-                value = _to_value(row.get(metric))
-                if (metric == PF_GATE_METRIC and value is not None
-                        and (current is None or current < PF_MIN_CURRENT_A)):
-                    value = None  # gate: load too low for power factor to mean anything
-                quality = "valid" if value is not None else "missing"
-                if quality == "valid" and (untrusted or replayed):
-                    # exporter: carried words may be stale, or the broker queue was
-                    # replayed so the timestamp is the delivery time (reason backlog_replay)
-                    quality = "estimated"
-                series[metric].append(Observation(timestamp=ts, value=value, quality=quality))
-    return series, context
-
+    cleaning = dataclasses.replace(V0_CLEANING, exclude_backlog=exclude_backlog)
+    series, stats = clean_csv(path, metrics, cleaning, max_rows=max_rows, strict_order=False)
+    return series, stats.context
 
 def split_on_gaps(observations: list[Observation], gap_seconds: float) -> list[list[Observation]]:
     """Cut a series wherever consecutive timestamps are farther apart than the gap.

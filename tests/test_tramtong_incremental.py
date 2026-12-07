@@ -74,18 +74,21 @@ class IncrementalMatchesBatchTests(unittest.TestCase):
             statuses_incr = [d.status for d in incr]
             self.assertEqual(statuses_batch, statuses_incr, f"split at {split}")
 
-    def test_repeated_or_earlier_timestamp_raises(self):
+    def test_repeated_or_earlier_timestamp_is_a_duplicate_timestamp_quality_result(self):
         # Batch turns equal timestamps into one duplicate_timestamp data_quality
-        # result; scoring both readings one by one would diverge from it.
+        # result. One reading at a time cannot merge two readings, so the later
+        # one gets the same data_quality issue and the state does not move.
         start = datetime(2026, 10, 28, 9, 0, tzinfo=timezone.utc)
         twins = [Observation(start, 5.0), Observation(start, 5.0)]
         batch = analyze_metric(twins, "average_current_a")
         self.assertEqual([d.status for d in batch], ["data_quality"])
+        self.assertEqual(batch[0].evidence["issue"], "duplicate_timestamp")
         state = IncrementalBaseline(config=_baseline_config(BASELINE_METRICS["average_current_a"]))
         state.advance(twins[0])
         for ts in (start, start - timedelta(seconds=1)):
-            with self.assertRaises(ValueError):
-                state.advance(Observation(ts, 5.0))
+            late = state.advance(Observation(ts, 5.0))
+            self.assertEqual((late.status, late.severity, late.evidence["issue"]),
+                             ("data_quality", "none", "duplicate_timestamp"))
         self.assertEqual(len(state.history), 1)
         self.assertEqual(state.last_timestamp, start)
 

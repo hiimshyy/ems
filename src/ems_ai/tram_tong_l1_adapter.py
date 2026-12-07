@@ -29,21 +29,41 @@ matching the CSV path.
 """
 from __future__ import annotations
 
+import collections
 from datetime import datetime
-from typing import Iterable, Mapping
+from typing import Iterable, Iterator, Mapping, Sequence
 
 from .anomaly import Observation, Quality
-from .tramtong_anomaly import (
+from .cleaning import (
     DELIVERY_BACKLOG,
-    PF_GATE_METRIC,
+    DELIVERY_LIVE,
+    FLAG_BACKLOG,
+    FLAG_DUPLICATE_DROPPED,
+    FLAG_FULL_FRAME,
+    FLAG_GAP_BEFORE,
+    FLAG_PHASE_SKEW,
+    FLAG_UNTRUSTED,
+    P_PHASES,
+    P_TOTAL,
     PF_GATE_ON,
-    PF_MIN_CURRENT_A,
+    REASON_AFTER_GAP,
+    REASON_DUPLICATE_TS,
+    REASON_GAP,
+    REASON_BACKLOG,
+    REASON_REJECTED_FRAME,
+    CleanedRow,
+    CleanedValue,
+    CleaningStats,
+    DqSpan,
+    classify_value,
+    phase_sum_skewed,
 )
+from .pipeline_config import CleaningConfig
+from .tramtong_anomaly import V0_CLEANING
 
 # Same rule as scripts/export_tram_tong_csv.py: 10-second windows anchored at the
 # first L0 record; a window holding more than the declared count is a replay.
 BACKLOG_WINDOW_SECONDS = 10
-DELIVERY_LIVE = "live"
 
 
 # L1 snapshot provenance tags (from tram_tong_map) -> anomaly quality flags.
@@ -65,64 +85,129 @@ def _parse_received_at(body: Mapping[str, object]) -> datetime:
     return ts
 
 
-def _metric_observation(entry: Mapping[str, object] | None, ts: datetime,
-                        carried_untrusted: bool = False) -> Observation:
-    """One metric's Observation from its L1 parameter entry (or None if absent).
-
-    ``carried_untrusted`` maps ``carried`` to ``estimated``.
-    """
+def _source(entry: Mapping[str, object] | None, carried_untrusted: bool
+            ) -> tuple[float | None, Quality, str | None]:
+    """Value, source quality and reason of one L1 parameter entry (before gating)."""
     if entry is None:
-        return Observation(timestamp=ts, value=None, quality="missing")
+        return None, "missing", None
     if entry.get("issue") == "non_finite_float":
-        return Observation(timestamp=ts, value=None, quality="invalid")
+        return None, "invalid", None
     quality = _PROVENANCE_QUALITY.get(entry.get("words"), "invalid")
     if carried_untrusted and entry.get("words") == "carried":
         quality = "estimated"
     raw = entry.get("value")
     if quality == "missing" or raw is None:
-        return Observation(timestamp=ts, value=None, quality="missing")
+        return None, "missing", None
     try:
         value = float(raw)  # L1 stores decimal text
     except (TypeError, ValueError):
-        return Observation(timestamp=ts, value=None, quality="invalid")
-    return Observation(timestamp=ts, value=value, quality=quality)
+        return None, "invalid", None
+    return value, quality, (REASON_AFTER_GAP if quality == "estimated" else None)
 
 
-def observations_from_snapshot(
-    body: Mapping[str, object], metrics: Iterable[str]
-) -> dict[str, Observation]:
-    """Map one decoded L1 snapshot body to one Observation per requested metric.
+def classify_snapshot(
+    body: Mapping[str, object], metrics: Iterable[str], cfg: CleaningConfig | None = None
+) -> tuple[dict[str, CleanedValue], int]:
+    """Quality and reason of each requested metric of one accepted L1 body, plus row flags.
 
+    Provenance drives the source quality: ``in_message``/``carried`` valid,
+    ``stale`` estimated, ``missing_word`` missing, ``non_finite_float`` invalid.
+    ``tram_tong_map`` marks held words ``stale`` only once a full frame has
+    anchored the cache, so in a snapshot with status ``no_full_frame_yet`` and
+    a ``suspected_loss`` ``carried`` words are estimated too. The shared
+    cleaning rules then apply (power factor load gate, backlog replay).
     A body without ``parameters`` yields ``missing`` for every metric.
-    PF is gated to ``missing`` when average current is below the load floor.
-    ``carried`` becomes ``estimated`` when the snapshot has no full frame yet
-    but a suspected loss, because ``tram_tong_map`` marks held words ``stale``
-    only once a full frame has anchored the cache.
     """
+    cfg = V0_CLEANING if cfg is None else cfg
     ts = _parse_received_at(body)
+    metrics = list(metrics)
     parameters = body.get("parameters")
     if not isinstance(parameters, Mapping):
-        return {m: Observation(timestamp=ts, value=None, quality="missing") for m in metrics}
+        return {m: CleanedValue(Observation(ts, None, "missing"), "missing_value") for m in metrics}, 0
 
     snapshot = body.get("snapshot")
     carried_untrusted = (isinstance(snapshot, Mapping)
                          and snapshot.get("status") == "no_full_frame_yet"
                          and snapshot.get("suspected_loss") is not None)
     replayed = body.get("delivery") == DELIVERY_BACKLOG
-    metrics = list(metrics)
-    gate_obs = _metric_observation(parameters.get(PF_GATE_ON), ts) if PF_GATE_ON in parameters else None
-    low_load = gate_obs is None or gate_obs.value is None or gate_obs.value < PF_MIN_CURRENT_A
-
-    result: dict[str, Observation] = {}
+    current, _, _ = _source(parameters.get(PF_GATE_ON), False) if PF_GATE_ON in parameters else (None, "missing", None)
+    result: dict[str, CleanedValue] = {}
+    estimated = False
     for metric in metrics:
-        obs = _metric_observation(parameters.get(metric), ts, carried_untrusted)
-        if replayed and obs.quality == "valid":
-            obs = Observation(timestamp=ts, value=obs.value, quality="estimated")
-        if metric == PF_GATE_METRIC and obs.value is not None and low_load:
-            obs = Observation(timestamp=ts, value=None, quality="missing")  # gate
-        result[metric] = obs
-    return result
+        value, quality, reason = _source(parameters.get(metric), carried_untrusted)
+        cleaned = classify_value(metric, value, ts=ts, source_quality=quality,
+                                 source_reason=reason, replayed=replayed,
+                                 current_a=current, cfg=cfg)
+        estimated = estimated or cleaned.observation.quality == "estimated"
+        result[metric] = cleaned
+    flags = 0
+    if replayed:
+        flags |= FLAG_BACKLOG
+    if estimated and not replayed:
+        flags |= FLAG_UNTRUSTED
+    if isinstance(snapshot, Mapping) and snapshot.get("anchor_received_at") == body.get("received_at"):
+        flags |= FLAG_FULL_FRAME  # this message is the anchoring full frame
+    totals = [_source(parameters.get(name), False)[0] for name in (P_TOTAL, *P_PHASES)]
+    if phase_sum_skewed(totals[0], totals[1:], cfg):
+        flags |= FLAG_PHASE_SKEW
+    return result, flags
 
+
+def observations_from_snapshot(
+    body: Mapping[str, object], metrics: Iterable[str], cfg: CleaningConfig | None = None
+) -> dict[str, Observation]:
+    """Map one decoded L1 snapshot body to one Observation per requested metric."""
+    cleaned, _ = classify_snapshot(body, metrics, cfg)
+    return {metric: value.observation for metric, value in cleaned.items()}
+
+
+def iter_clean_l1(
+    bodies: Iterable[Mapping[str, object]],
+    metrics: Sequence[str],
+    cfg: CleaningConfig,
+    stats: CleaningStats,
+    *,
+    strict_order: bool = True,
+) -> Iterator[CleanedRow]:
+    """Stream cleaned rows from L1 bodies in L0 arrival order (same rules as the CSV route).
+
+    A body with neither ``received_at`` nor ``parameters`` is a rejected frame
+    (R7): it is counted under ``rejected_frame`` and skipped. With
+    ``strict_order`` a timestamp not later than the last kept row is dropped as
+    ``duplicate_timestamp`` (R6), exactly like the CSV route.
+    """
+    metrics = list(metrics)
+    for metric in metrics:
+        stats.metric_reasons.setdefault(metric, collections.Counter())
+    last_ts: datetime | None = None
+    for body in bodies:
+        stats.rows_read += 1
+        if "received_at" not in body and "parameters" not in body:
+            stats.rows_dropped[REASON_REJECTED_FRAME] += 1
+            continue
+        ts = _parse_received_at(body)
+        if strict_order and last_ts is not None and ts <= last_ts:
+            stats.rows_dropped[REASON_DUPLICATE_TS] += 1
+            stats.flagged.append((ts, FLAG_DUPLICATE_DROPPED))
+            stats.note_row(ts, REASON_DUPLICATE_TS)
+            continue
+        values, flags = classify_snapshot(body, metrics, cfg)
+        if last_ts is not None and (ts - last_ts).total_seconds() > cfg.gap_seconds:
+            flags |= FLAG_GAP_BEFORE
+            stats.gaps += 1
+            stats.spans.append(DqSpan(REASON_GAP, last_ts, ts, 0))
+        for metric, cleaned in values.items():
+            if cleaned.reason is not None:
+                stats.metric_reasons[metric][cleaned.reason] += 1
+        row_reason = (REASON_BACKLOG if flags & FLAG_BACKLOG and cfg.exclude_backlog
+                      else REASON_AFTER_GAP if flags & FLAG_UNTRUSTED else None)
+        stats.note_row(ts, row_reason)
+        if flags:
+            stats.flagged.append((ts, flags))
+        stats.rows_kept += 1
+        last_ts = ts
+        yield CleanedRow(ts, values, flags, body.get("delivery"), None)  # type: ignore[arg-type]
+    stats.finish()
 
 def annotate_delivery(
     bodies: Iterable[Mapping[str, object]],

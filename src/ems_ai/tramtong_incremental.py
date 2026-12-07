@@ -10,9 +10,13 @@ primitives from ``anomaly.py`` directly, so incremental output matches a batch
 ``detect_baseline_residuals`` run reading-for-reading. History holds only
 earlier valid observations, exactly as the batch path does. A time gap longer
 than ``GAP_RESET_SECONDS`` clears history, mirroring the batch ``split_on_gaps``.
-Timestamps must increase strictly: batch scoring sorts readings and reports
+Timestamps must increase strictly. Batch scoring sorts readings and reports
 equal timestamps as one ``duplicate_timestamp`` data_quality result, which one
-reading at a time cannot reproduce, so a repeated or earlier timestamp raises.
+reading at a time cannot reproduce. Both routes therefore share one rule: the
+cleaning stage keeps the first reading and drops every later reading whose
+timestamp is not later (reason ``duplicate_timestamp``, counted and reported),
+and ``advance`` answers such a reading with the same ``duplicate_timestamp``
+data_quality detection and leaves the state unchanged.
 
 State serializes to JSON (stdlib) so a worker can persist and resume between
 polls. Threshold metrics (frequency, voltage) are stateless per reading and are
@@ -32,6 +36,7 @@ from .anomaly import (
     _score_valid_baseline,
     quality_issue,
 )
+from .cleaning import REASON_DUPLICATE_TS
 from .tramtong_anomaly import GAP_RESET_SECONDS
 
 
@@ -58,11 +63,13 @@ class IncrementalBaseline:
         Mirrors the batch per-reading path: a time gap clears history, a quality
         issue yields a data_quality detection without entering history, and a
         valid reading is scored then appended. A timestamp at or before the last
-        one raises ValueError and leaves the state unchanged; replay in batch.
+        one yields a ``duplicate_timestamp`` data_quality detection and leaves the
+        state unchanged.
         """
         timestamp = observation.timestamp
         if self.last_timestamp is not None and timestamp <= self.last_timestamp:
-            raise ValueError("incremental scoring needs strictly increasing timestamps")
+            return _quality_detection(timestamp, [observation], REASON_DUPLICATE_TS,
+                                      self.config.version)
         if (self.last_timestamp is not None
                 and (timestamp - self.last_timestamp).total_seconds() > self.gap_seconds):
             self.history = []

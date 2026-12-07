@@ -1,0 +1,152 @@
+"""Versioned configuration of the Tram Tong event pipeline.
+
+Every tunable number of the cleaning, bucketing, detection and grouping stages
+lives in one JSON file. The code holds no defaults: a missing key, an unknown
+key or a value of the wrong type stops with ``ConfigError``. The numbers in
+``examples/tramtong-*.json`` are proposals, not operator-approved limits.
+
+The SHA-256 of the canonical JSON is recorded in reports so a result can be
+tied to the exact configuration that produced it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+from math import isfinite
+from pathlib import Path
+from typing import Any, Mapping
+
+
+class ConfigError(ValueError):
+    """The configuration is incomplete or has an invalid value."""
+
+
+def _section(body: Any, name: str, required: tuple[str, ...]) -> Mapping[str, Any]:
+    if not isinstance(body, Mapping):
+        raise ConfigError(f"{name} must be an object")
+    missing = [key for key in required if key not in body]
+    if missing:
+        raise ConfigError(f"{name} is missing required keys: {missing}")
+    unknown = sorted(set(body) - set(required))
+    if unknown:
+        raise ConfigError(f"{name} has unknown keys: {unknown}")
+    return body
+
+
+def _number(body: Mapping[str, Any], key: str, name: str, *, positive: bool = True) -> float:
+    value = body[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+        raise ConfigError(f"{name}.{key} must be a finite number")
+    if positive and value <= 0:
+        raise ConfigError(f"{name}.{key} must be positive")
+    return float(value)
+
+
+def _integer(body: Mapping[str, Any], key: str, name: str, *, minimum: int = 1) -> int:
+    value = body[key]
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ConfigError(f"{name}.{key} must be an integer >= {minimum}")
+    return value
+
+
+def _boolean(body: Mapping[str, Any], key: str, name: str) -> bool:
+    value = body[key]
+    if not isinstance(value, bool):
+        raise ConfigError(f"{name}.{key} must be true or false")
+    return value
+
+
+def _text(body: Mapping[str, Any], key: str, name: str) -> str:
+    value = body[key]
+    if not isinstance(value, str) or not value or value.strip() != value:
+        raise ConfigError(f"{name}.{key} must be a nonempty, trimmed string")
+    return value
+
+
+def _texts(body: Mapping[str, Any], key: str, name: str) -> tuple[str, ...]:
+    value = body[key]
+    if (not isinstance(value, list)
+            or any(not isinstance(item, str) or not item for item in value)
+            or len(set(value)) != len(value)):
+        raise ConfigError(f"{name}.{key} must be a list of unique nonempty strings")
+    return tuple(value)
+
+
+@dataclass(frozen=True)
+class CleaningConfig:
+    """Stage S2 parameters (R3, R4, R5, R8, R9, R10 of the W6 spec).
+
+    gap_seconds           R4: a longer silence between rows resets baseline history
+    pf_min_current_a      R5: power factor is ``missing`` below this average current
+    exclude_backlog       R3: rows with ``delivery=backlog_suspected`` are never scored
+    phase_sum_tolerance   R9: relative |P_total - sum(P_phase)| above which the row is tagged
+    phase_sum_min_kw      R9: no tag when both totals are below this magnitude
+    counter_max_power_kw  R8: physical ceiling used to reject an energy counter step
+    frozen_metrics        R10: registers known not to change; never configured for detection
+    """
+
+    gap_seconds: float
+    pf_min_current_a: float
+    exclude_backlog: bool
+    phase_sum_tolerance: float
+    phase_sum_min_kw: float
+    counter_max_power_kw: float
+    frozen_metrics: tuple[str, ...]
+
+    FIELDS = ("gap_seconds", "pf_min_current_a", "exclude_backlog", "phase_sum_tolerance",
+              "phase_sum_min_kw", "counter_max_power_kw", "frozen_metrics")
+
+    def __post_init__(self) -> None:
+        for name in ("gap_seconds", "pf_min_current_a", "phase_sum_tolerance",
+                     "phase_sum_min_kw", "counter_max_power_kw"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0:
+                raise ConfigError(f"cleaning.{name} must be a positive finite number")
+        if not isinstance(self.exclude_backlog, bool):
+            raise ConfigError("cleaning.exclude_backlog must be true or false")
+
+    @classmethod
+    def from_mapping(cls, body: Any) -> "CleaningConfig":
+        data = _section(body, "cleaning", cls.FIELDS)
+        return cls(
+            gap_seconds=_number(data, "gap_seconds", "cleaning"),
+            pf_min_current_a=_number(data, "pf_min_current_a", "cleaning"),
+            exclude_backlog=_boolean(data, "exclude_backlog", "cleaning"),
+            phase_sum_tolerance=_number(data, "phase_sum_tolerance", "cleaning"),
+            phase_sum_min_kw=_number(data, "phase_sum_min_kw", "cleaning"),
+            counter_max_power_kw=_number(data, "counter_max_power_kw", "cleaning"),
+            frozen_metrics=_texts(data, "frozen_metrics", "cleaning"),
+        )
+
+
+@dataclass(frozen=True)
+class PipelineConfig:
+    config_id: str
+    cleaning: CleaningConfig
+    sha256: str
+
+    TOP_LEVEL = ("config_id", "cleaning")
+
+
+def canonical_json(body: Mapping[str, Any]) -> str:
+    return json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+                      allow_nan=False)
+
+
+def parse_pipeline_config(body: Any) -> PipelineConfig:
+    data = _section(body, "config", PipelineConfig.TOP_LEVEL)
+    return PipelineConfig(
+        config_id=_text(data, "config_id", "config"),
+        cleaning=CleaningConfig.from_mapping(data["cleaning"]),
+        sha256=sha256(canonical_json(body).encode("utf-8")).hexdigest(),
+    )
+
+
+def load_pipeline_config(path: str | Path) -> PipelineConfig:
+    try:
+        body = json.loads(Path(path).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"config is not valid JSON: {exc}") from exc
+    return parse_pipeline_config(body)
