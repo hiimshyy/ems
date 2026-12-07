@@ -16,7 +16,11 @@ reading at a time cannot reproduce. Both routes therefore share one rule: the
 cleaning stage keeps the first reading and drops every later reading whose
 timestamp is not later (reason ``duplicate_timestamp``, counted and reported),
 and ``advance`` answers such a reading with the same ``duplicate_timestamp``
-data_quality detection and leaves the state unchanged.
+data_quality detection and leaves the state unchanged. Every reader in this
+repository applies that rule, the event pipeline and the v0 runner (``read_all``)
+alike. Only a caller that hands ``analyze_metric`` a series with repeated times
+directly, bypassing those readers, still gets the older grouping of twins into one
+result; that path is not used by any runner.
 
 State serializes to JSON (stdlib) so a worker can persist and resume between
 polls. Threshold metrics (frequency, voltage) are stateless per reading and are

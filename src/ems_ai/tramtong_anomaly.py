@@ -170,11 +170,17 @@ def read_all(
     carries delivery times, not measurement times, so those rows are never
     scored and never enter the baseline history. The counter tallies
     delivery/frame context when the trust columns are present. A file with more
-    than ``max_rows`` data rows stops with an error. Rows keep file order:
-    equal or earlier timestamps are grouped later by ``analyze_metric``.
+    than ``max_rows`` data rows stops with an error. A row whose timestamp is
+    not later than the last kept row is dropped as ``duplicate_timestamp`` (the
+    first one stays), exactly like the event pipeline, and counted in the
+    returned counter under ``dropped=duplicate_timestamp``. So ``analyze_metric``
+    only ever sees strictly increasing times from this reader and agrees with
+    ``IncrementalBaseline``.
     """
     cleaning = dataclasses.replace(V0_CLEANING, exclude_backlog=exclude_backlog)
-    series, stats = clean_csv(path, metrics, cleaning, max_rows=max_rows, strict_order=False)
+    series, stats = clean_csv(path, metrics, cleaning, max_rows=max_rows, strict_order=True)
+    for reason, count in stats.rows_dropped.items():
+        stats.context[f"dropped={reason}"] += count
     return series, stats.context
 
 def split_on_gaps(observations: list[Observation], gap_seconds: float) -> list[list[Observation]]:

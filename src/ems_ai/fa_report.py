@@ -78,7 +78,7 @@ def run_v0_profile(csv_path: str, *, max_rows: int) -> V0Profile:
     plan = scan_plan(include_voltage_baseline=False)
     metrics = list(dict.fromkeys(metric for metric, _ in plan))
     cleaning = dataclasses.replace(V0_CLEANING, exclude_backlog=False)
-    series, stats = clean_csv(csv_path, metrics, cleaning, max_rows=max_rows, strict_order=False)
+    series, stats = clean_csv(csv_path, metrics, cleaning, max_rows=max_rows, strict_order=True)
     index = FlagIndex(stats)
     anomalies = backlog = 0
     by_metric: collections.Counter = collections.Counter()
