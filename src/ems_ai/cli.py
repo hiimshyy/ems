@@ -229,6 +229,20 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--max-points", type=int, required=True)
     evaluate.add_argument("--value-domain", choices=("signed", "nonnegative"), required=True)
 
+    tramtong = commands.add_parser(
+        "tramtong-events",
+        help="run a Tram Tong CSV through cleaning, buckets, detector and write ems-event-v1 files",
+    )
+    tramtong.add_argument("--csv", type=Path, required=True)
+    tramtong.add_argument("--config", type=Path, required=True)
+    tramtong.add_argument("--max-rows", type=int, required=True)
+    tramtong.add_argument("--max-events", type=int, required=True)
+    tramtong.add_argument("--out-dir", type=Path, required=True)
+    tramtong.add_argument("--pipeline-version", help="40-hex commit; default is git HEAD of the current directory")
+    tramtong.add_argument("--previous-events", type=Path, help="events.jsonl of an earlier run to diff against")
+    tramtong.add_argument("--max-previous-lines", type=int)
+    tramtong.add_argument("--db", type=Path, help="ledger whose outbox stages the events")
+
     model = commands.add_parser("model", help="show a stored forecast evaluation model card")
     model.add_argument("--db", type=Path, required=True)
     model.add_argument("--id", required=True)
@@ -591,6 +605,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                           "status": outcome.status,
                           "best_mae_model": outcome.best_mae_model}, ensure_ascii=False))
         return 0
+
+    if args.command == "tramtong-events":
+        from .tramtong_pipeline import run_cli
+
+        return run_cli(args, parser)
 
     if args.command == "model":
         if not args.db.is_file():

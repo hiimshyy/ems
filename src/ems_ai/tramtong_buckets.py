@@ -28,6 +28,7 @@ from .cleaning import (
     FLAG_PHASE_SKEW,
     FLAG_UNTRUSTED,
     CleanedRow,
+    REASON_COUNTER_JUMP,
     REASON_LOW_COVERAGE,
     CleaningStats,
     DqSpan,
@@ -269,3 +270,10 @@ def dq_low_coverage_spans(buckets: Sequence[Bucket], stats: CleaningStats) -> No
     for bucket in buckets:
         if bucket.n_rows and not bucket.any_valid:
             stats.spans.append(DqSpan(REASON_LOW_COVERAGE, bucket.start, bucket.end, bucket.n_rows))
+
+
+def dq_counter_spans(buckets: Sequence[Bucket], stats: CleaningStats) -> None:
+    """Append one ``counter_jump`` span per bucket whose energy delta was rejected (R8)."""
+    for bucket in buckets:
+        if any(reason == REASON_COUNTER_JUMP for reason in bucket.energy_reason.values()):
+            stats.spans.append(DqSpan(REASON_COUNTER_JUMP, bucket.start, bucket.end, bucket.n_rows))
