@@ -34,6 +34,7 @@ Lõi phân tích chuỗi thời gian cho Điện, Nước và Gas. Theo thông t
 - `synthetic_load.py`: tạo fixture Điện/Nước/Gas có giới hạn, đánh dấu rõ dữ liệu tổng hợp để chạy benchmark lặp lại trên Jetson; đường nhập ngoại tuyến dùng một transaction SQLite.
 - `result_projection.py`: chiếu báo cáo nội bộ sang JSON kết quả `draft-1` cho anomaly, forecast và condition để đối chiếu với EMS; chưa phát ra hệ thống ngoài.
 - `delivery_outbox.py`, `storage.py`: chuẩn bị bản chiếu kết quả trong hàng đợi SQLite có ID ổn định và dấu vết ACK nội bộ; chưa có adapter gửi hoặc kiểm chứng ACK từ EMS.
+- `cleaning.py`, `tramtong_buckets.py`, `bucket_detector.py`, `tramtong_incidents.py`, `tramtong_events.py`, `tramtong_tags.py`, `fa_report.py`, `baseline_run.py`: chuỗi sự kiện **trạm tổng điện** (làm sạch dùng chung, bucket, robust z-score, gộp incident, `ems-event-v1`, báo cáo báo nhầm, một lệnh `baseline-run`). Xem [chuỗi sự kiện trạm tổng](docs/TRAMTONG_EVENT_PIPELINE.md). Đây là bản nháp chưa được EMS duyệt; ngưỡng là đề xuất.
 - `forecast_evaluation.py`: so sánh năm baseline dự báo trên cùng các fold walk-forward, lưu model card đánh giá có phiên bản vào lớp `models`; không tự triển khai ứng viên.
 - `operator_review.py`: ghi đánh giá của người vận hành vào L3 dưới dạng tài liệu bất biến trỏ đến nhãn rule, và nạp một tập đánh giá được chọn tường minh vào dataset; danh tính người đánh giá hiện do CLI khai báo, chưa được EMS xác thực.
 - `anomaly_evaluation.py`: đếm TP/FP/FN/TN và độ phủ trên tập đánh giá được chọn, phân nhóm theo báo cáo/rule/luồng; các tỷ lệ chỉ có ý nghĩa trong tập được xem xét.
@@ -54,6 +55,8 @@ uv run ems-ai --help
 ```
 
 Các lệnh `ems-ai ...` và `python scripts/...` trong tài liệu này chạy trên máy phát triển bằng cách thêm tiền tố `uv run`.
+
+Một số bài kiểm thử cần CSV đo thật nằm ngoài git. Đặt `EMS_DATA_DIR` trỏ tới thư mục chứa chúng (chỉ đọc) để chạy; nếu không, các bài đó bị bỏ qua kèm thông báo nêu tên biến. Trạng thái ngày 07/12/2026: 286 bài, 4 bài bỏ qua khi không có `EMS_DATA_DIR`.
 
 `examples/synthetic-config.json` là **ví dụ tổng hợp để thử phần mềm**, gồm ba utility. Tất cả tên meter, metric, đơn vị, chu kỳ, mức phủ bucket tối thiểu, ngưỡng, horizon và ngày tham chiếu trong đó chỉ là giá trị minh họa; **không dùng để vận hành nhà máy**. Cấu hình thực phải được đối chiếu với payload gateway và xác nhận bởi IoT/EMS cùng kỹ sư vận hành. Bộ nạp cấu hình từ chối trường lạ, khóa JSON trùng, luồng thiếu metric/đơn vị hoặc tham số bắt buộc.
 
@@ -137,6 +140,19 @@ ems-ai benchmark --db /data/ems-ai.sqlite \
 `review-observation` cho phép đánh giá một bucket trong báo cáo **không cần nhãn rule**; `evaluate-baseline` đối chiếu baseline thống kê với các review bucket đã chọn, báo riêng trường hợp mô hình không đủ dữ liệu. Cần khai báo lý do chọn mẫu để người đọc đánh giá nguy cơ thiên lệch. Xem [quy trình L3 dự thảo](docs/OPERATOR_REVIEW_DRAFT.md); tỷ lệ trên tập review chưa phải độ chính xác thực địa.
 
 Phải chọn tường minh protocol, QoS và `--tls` hoặc `--no-tls`. Có thể lặp `--topic` cho các filter **không chồng lặp**; hai filter cụ thể trong [ảnh/topic đã cung cấp](docs/MQTT_CONTRACT_DRAFT.md) đều nằm trong wildcard rộng thứ ba, nên không đăng ký cả ba. Broker dùng **MQTT 3.1.1**, phù hợp với adapter PoC. Dòng `--no-tls` chỉ minh họa mạng thử nghiệm tin cậy; nếu broker dùng TLS, thay bằng `--tls --ca-certs /path/to/ca.pem`. Với tài khoản, thêm `--username USER --password-env MQTT_PASSWORD_ENV` và đặt mật khẩu trong biến môi trường tương ứng. Không đưa mật khẩu trực tiếp trên dòng lệnh. `NDCR2487` đã được broker chấp nhận ở bước CONNECT và SUBSCRIBE QoS 0 cho hai filter cụ thể; probe đọc metadata của tối đa năm bản tin, không lưu payload. [Probe](scripts/mqtt_connect_probe.py) hỏi mật khẩu qua prompt. Có thể lặp lại phép thử: `python scripts/mqtt_connect_probe.py --host 58.84.1.51 --port 1883 --client-id NDCR2487 --username iwoclouddat --topic 'iwoclouddat/DAT/INVT_COMMON_0000/#' --topic 'iwoclouddat/DAT/DAT_COMMON_0000/#' --listen-seconds 15 --max-messages 5`. `NDCR248` là ID cũ có thể đang hoạt động, không dùng để thử. Topic/filter và mức QoS trong ví dụ là tham số thử nghiệm, chưa phải giá trị khuyến nghị cho hệ thống.
+
+## Chuỗi sự kiện trạm tổng điện
+
+Chuỗi này đi từ CSV snapshot của Trạm Tổng (đường L1 dùng cùng bước làm sạch) đến sự kiện và báo cáo báo nhầm. Mọi tham số nằm trong file cấu hình bắt buộc (`examples/tramtong-pipeline.json` bucket 15 phút theo Research; `examples/tramtong-pipeline-spec.json` bucket 60 s, gộp 300 s theo spec). Các giá trị là đề xuất, chưa được anh Sỹ hay kỹ sư vận hành chốt; [so sánh hai cấu hình](docs/TRAMTONG_CONFIG_COMPARISON.md) trên snapshot 16 ngày.
+
+```sh
+ems-ai baseline-run --csv tram-tong.csv --config examples/tramtong-pipeline.json \
+  --max-rows 450000 --max-events 200000 --out-dir out/run1 --min-day-coverage-hours 16 --with-v0
+```
+
+Lệnh ghi `events.jsonl` (`ems-event-v1`, có thể chứa giá trị đo trong `evidence.peak`), `dq-events.jsonl`, `fa_report.json`/`.md` (chỉ số đếm, không giá trị đo) và `manifest.json` (commit, SHA-256 dữ liệu và cấu hình, lệnh, SHA-256 đầu ra, thời gian, RAM đỉnh trên Linux hoặc `null`). Giới hạn bắt buộc, không ghi đè, cùng đầu vào/cấu hình/commit cho cùng byte đầu ra. `tramtong-events` và `tramtong-fa-report` chạy riêng từng phần. Schema nháp nằm ở `docs/ems-event-v1.schema.json` và `docs/ems-dq-event-v1.schema.json`; [mô tả định dạng](docs/EMS_EVENT_V1.md). Hàng đợi outbox có thể nhận sự kiện (`--db` ở `tramtong-events`) nhưng chưa có tiến trình gửi và chưa có ACK từ EMS.
+
+Chưa có nhãn của người vận hành, nên chưa có số liệu về độ chính xác hay báo nhầm thực địa.
 
 ## Container và giới hạn triển khai
 

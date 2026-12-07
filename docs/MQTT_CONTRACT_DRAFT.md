@@ -48,7 +48,7 @@ Phương pháp kiểm chéo counter: mức tăng của tổng thể tích trong 
 | `lng_actual_flow_rate` | `a30000`, `a30001` | float32 ABCD, m³/h | ✅ ABCD đúng. ⚠️ Đơn vị gốc là **m³/s**: mức tăng tổng / tích phân giá trị gốc = **3600,04** trong 38 phút (và 3603 trong 1,85 phút ngày 30/10). Muốn ra m³/h phải nhân 3600 |
 | `lng_normal_flow_rate` | `a30002`, `a30003` | float32 ABCD, Nm³/h | ✅ ABCD đúng. ⚠️ Cũng là **Nm³/s**, tỷ lệ **3600,08** |
 | `lng_temperature_c` | `a30022` | float32/int16 | ❌ Không xuất hiện (cả `a30022` lẫn `a30023`), kể cả trong full frame |
-| `lng_absolute_pressure` | `a30024`, `a30025` | float32/uint16, bar(a) | ⚠️ ABCD cho chuỗi liền mạch nhưng độ lớn bậc 10⁵, khớp với **Pa** gần áp suất khí quyển hơn là bar(a). Cần IoT xác nhận đơn vị |
+| `lng_absolute_pressure` | `a30024`, `a30025` | float32/uint16, bar(a) | ⚠️ ABCD cho chuỗi liền mạch nhưng độ lớn bậc 10⁵, khớp với **Pa** gần áp suất khí quyển hơn là bar(a). Register map của IoT (`modbus_register_map_water_gas.md`, dòng 58) đã ghi giá trị gốc là **Pa** và bar(a) = Pa ÷ 100000; `scripts/export_water_gas_csv.py` đã áp dụng hệ số này. Còn chờ IoT xác nhận bằng văn bản cho payload thật |
 | `lng_total_volume_m3` | `a30028`–`a30031` | uint32/float32 | ✅ Là **float64 ABCD** bốn thanh ghi. `a30028` chỉ có trong full frame |
 | `lng_total_normal_volume_nm3` | `a30032`–`a30035` | uint32/float32 | ✅ **float64 ABCD** bốn thanh ghi. `a30032` chỉ có trong full frame |
 
