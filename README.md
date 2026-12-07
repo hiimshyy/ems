@@ -150,7 +150,7 @@ ems-ai baseline-run --csv tram-tong.csv --config examples/tramtong-pipeline.json
   --max-rows 450000 --max-events 200000 --out-dir out/run1 --min-day-coverage-hours 16 --with-v0
 ```
 
-Lệnh ghi `events.jsonl` (`ems-event-v1`, có thể chứa giá trị đo trong `evidence.peak`), `dq-events.jsonl`, `fa_report.json`/`.md` (chỉ số đếm, không giá trị đo) và `manifest.json` (commit, SHA-256 dữ liệu và cấu hình, lệnh, SHA-256 đầu ra, thời gian, RAM đỉnh trên Linux hoặc `null`). Giới hạn bắt buộc, không ghi đè, cùng đầu vào/cấu hình/commit cho cùng byte đầu ra. `tramtong-events` và `tramtong-fa-report` chạy riêng từng phần. Schema nháp nằm ở `docs/ems-event-v1.schema.json` và `docs/ems-dq-event-v1.schema.json`; [mô tả định dạng](docs/EMS_EVENT_V1.md). Hàng đợi outbox có thể nhận sự kiện (`--db` ở `tramtong-events`) nhưng chưa có tiến trình gửi và chưa có ACK từ EMS.
+Lệnh ghi `events.jsonl` (`ems-event-v1`, có thể chứa giá trị đo trong `evidence.peak`), `dq-events.jsonl`, `fa_report.json`/`.md` (chỉ số đếm, không giá trị đo) và `manifest.json` (commit, SHA-256 dữ liệu và cấu hình, lệnh, SHA-256 đầu ra, thời gian, RAM đỉnh trên Linux hoặc `null`). Giới hạn bắt buộc, không ghi đè, cùng đầu vào/cấu hình/commit cho cùng byte đầu ra. `tramtong-events` và `tramtong-fa-report` chạy riêng từng phần. Schema nháp nằm ở `docs/ems-event-v1.schema.json` và `docs/ems-dq-event-v1.schema.json`; [mô tả định dạng đầu ra](docs/EMS_EVENT_V1.md); [hợp đồng dữ liệu đầu vào](docs/EMS_DATA_CONTRACT_V1.md). Hàng đợi outbox có thể nhận sự kiện (`--db` ở `tramtong-events`) nhưng chưa có tiến trình gửi và chưa có ACK từ EMS.
 
 Chưa có nhãn của người vận hành, nên chưa có số liệu về độ chính xác hay báo nhầm thực địa.
 
