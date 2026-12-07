@@ -9,10 +9,12 @@ same input, including gap resets and PF load-gating.
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ems_ai.anomaly import Observation  # noqa: E402
 from ems_ai.tramtong_anomaly import (  # noqa: E402
@@ -22,9 +24,11 @@ from ems_ai.tramtong_anomaly import (  # noqa: E402
 )
 from ems_ai.tramtong_anomaly import _baseline_config  # noqa: E402
 from ems_ai.tramtong_incremental import IncrementalBaseline  # noqa: E402
+from real_data import real_data_path, skip_reason  # noqa: E402
+from synthetic_tramtong import build_rows, write_csv  # noqa: E402
 
 
-DATA = Path(__file__).resolve().parents[1] / "data" / "tram-tong-20261028-29-overnight-trust.csv"
+DATA = real_data_path("tram-tong-20261028-29-overnight-trust.csv")
 MAX_ROWS = 100_000
 
 
@@ -40,7 +44,7 @@ def _incremental(observations, config, split_at):
 
 
 class IncrementalMatchesBatchTests(unittest.TestCase):
-    @unittest.skipUnless(DATA.exists(), f"real data not present: {DATA}")
+    @unittest.skipUnless(DATA.exists(), skip_reason(DATA))
     def test_incremental_equals_batch_on_real_data(self):
         metrics = ["average_current_a", "total_power_factor"]
         series, _ = read_all(str(DATA), metrics, max_rows=MAX_ROWS)
@@ -56,7 +60,7 @@ class IncrementalMatchesBatchTests(unittest.TestCase):
                 self.assertEqual(b.score, i.score, f"{metric} @ {b.timestamp}")
                 self.assertEqual(b.event_type, i.event_type, f"{metric} @ {b.timestamp}")
 
-    @unittest.skipUnless(DATA.exists(), f"real data not present: {DATA}")
+    @unittest.skipUnless(DATA.exists(), skip_reason(DATA))
     def test_save_restore_at_every_quarter_still_matches(self):
         # A worker may persist at any point; try several split points on one metric.
         series, _ = read_all(str(DATA), ["average_current_a"], max_rows=MAX_ROWS)
@@ -84,6 +88,52 @@ class IncrementalMatchesBatchTests(unittest.TestCase):
                 state.advance(Observation(ts, 5.0))
         self.assertEqual(len(state.history), 1)
         self.assertEqual(state.last_timestamp, start)
+
+class IncrementalMatchesBatchSyntheticTests(unittest.TestCase):
+    """Same property as the real-data tests, on an invented fixture kept in the repo."""
+
+    METRICS = ["average_current_a", "total_power_factor", "total_active_power_kw"]
+
+    @classmethod
+    def setUpClass(cls):
+        rows = build_rows(
+            count=2500, step_seconds=2.4,
+            spikes=((900, 902, 4.0), (1700, 1700, 0.2)),
+            gaps=((1200, 150.0),),
+            untrusted=((1201, 1230),),
+            backlog=((300, 360),),
+            low_load=((2000, 2040),),
+        )
+        cls._dir = tempfile.TemporaryDirectory()
+        cls.path = write_csv(Path(cls._dir.name) / "synthetic.csv", rows)
+        cls.series, _ = read_all(cls.path, cls.METRICS, max_rows=5000)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._dir.cleanup()
+
+    def test_fixture_exercises_every_branch(self):
+        current = analyze_metric(self.series["average_current_a"], "average_current_a")
+        statuses = {d.status for d in current}
+        self.assertEqual(statuses, {"normal", "anomaly", "insufficient_data", "data_quality"})
+        pf = self.series["total_power_factor"]
+        self.assertTrue(any(o.quality == "missing" for o in pf))  # low-load gate
+
+    def test_incremental_equals_batch_at_several_split_points(self):
+        for metric in self.METRICS:
+            observations = self.series[metric]
+            batch = analyze_metric(observations, metric)
+            config = _baseline_config(BASELINE_METRICS[metric])
+            n = len(observations)
+            for split in (0, 1, n // 4, n // 2, 3 * n // 4, n - 1):
+                incr = _incremental(observations, config, split_at=split)
+                self.assertEqual(len(batch), len(incr), f"{metric} split {split}")
+                for b, i in zip(batch, incr):
+                    self.assertEqual(
+                        (b.status, b.severity, b.score, b.event_type),
+                        (i.status, i.severity, i.score, i.event_type),
+                        f"{metric} split {split} @ {b.timestamp}",
+                    )
 
 
 if __name__ == "__main__":
