@@ -220,6 +220,23 @@ class ConfigFileTests(unittest.TestCase):
         self.assertEqual(cfg.buckets.bucket_seconds, 900)
         self.assertEqual(len(cfg.sha256), 64)
 
+    def test_the_spec_config_differs_only_in_resolution_and_grouping_gaps(self):
+        folder = Path(__file__).resolve().parents[1] / "examples"
+        current = load_pipeline_config(folder / "tramtong-pipeline.json")
+        spec = load_pipeline_config(folder / "tramtong-pipeline-spec.json")
+        self.assertEqual((spec.buckets.bucket_seconds, spec.grouping.episode_gap_seconds,
+                          spec.grouping.incident_gap_seconds), (60, 300.0, 300.0))
+        self.assertEqual(spec.buckets.min_bucket_coverage * spec.buckets.reference_rows_per_bucket, 5)
+        self.assertEqual(spec.cleaning, current.cleaning)                 # counter_max_power_kw unchanged
+        self.assertEqual(spec.cleaning.counter_max_power_kw, 2000.0)
+        for name in ("watch_score", "medium_score", "high_score", "min_scale_absolute", "flatline_seconds"):
+            self.assertEqual(getattr(spec.detector, name), getattr(current.detector, name), name)
+        # the same wall-clock spans, counted in 60-second buckets instead of 900-second ones
+        ratio = current.buckets.bucket_seconds // spec.buckets.bucket_seconds
+        for name in ("lookback_buckets", "min_history_buckets", "max_gap_buckets", "persist_buckets"):
+            self.assertEqual(getattr(spec.detector, name), getattr(current.detector, name) * ratio, name)
+        self.assertNotEqual(spec.sha256, current.sha256)
+
 
 if __name__ == "__main__":
     unittest.main()
