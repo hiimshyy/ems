@@ -34,7 +34,7 @@ from .tramtong_anomaly import (
 from .tramtong_buckets import Bucket
 from .tramtong_incidents import Incident
 from .tramtong_pipeline import PipelineResult
-from .tramtong_tags import ARTEFACT_TAGS, FlagIndex, tags_for_window
+from .tramtong_tags import ARTEFACT_TAGS, TAG_PHASE_SKEW, FlagIndex, tags_for_window
 
 
 REPORT_VERSION = "fa-report-v1"
@@ -42,6 +42,9 @@ LABELS = ("anomaly", "normal", "unresolved")
 REASON_TAGS = ("load_change", "regime_change", "data_error", "other")
 V0_EPISODE_GAP_SECONDS = 60.0
 VN_OFFSET = timedelta(hours=7)
+# phase_sum_skew is on about 4 % of the rows, so nearly every 15-minute window holds one:
+# a share that counts it says little. Both shares are reported.
+STRICT_ARTEFACT_TAGS = ARTEFACT_TAGS - {TAG_PHASE_SKEW}
 
 
 class ReviewError(ValueError):
@@ -198,6 +201,7 @@ def build_fa_report(
     per_day_v1 = _per_day((_vn_day(i.window_start) for i in reportable), keep)
     tagged = [tags_by_key.get(i.event_key, ()) for i in reportable]
     artefact = sum(bool(ARTEFACT_TAGS & set(tags)) for tags in tagged)
+    strict = sum(bool(STRICT_ARTEFACT_TAGS & set(tags)) for tags in tagged)
     tag_counts = collections.Counter(t for tags in tagged for t in tags)
     report: dict[str, object] = {
         "report_version": REPORT_VERSION,
@@ -214,6 +218,8 @@ def build_fa_report(
             "m1_incidents_per_day": _spread(per_day_v1),
             "m2_artefact_share": round(artefact / len(reportable), 4) if reportable else None,
             "m2_artefact_incidents": artefact,
+            "m2_artefact_share_without_phase_sum_skew":
+                round(strict / len(reportable), 4) if reportable else None,
             "tag_counts": dict(sorted(tag_counts.items())),
             "incidents": [
                 {"event_key": i.event_key, "event_type": i.event_type, "severity": i.severity,
@@ -233,6 +239,7 @@ def build_fa_report(
         v0_tags = [tags_for_window(index, e.start, e.end, [e.metric], [], first_row_ts=e.start)
                    for e in v0.episodes]
         v0_artefact = sum(bool(ARTEFACT_TAGS & set(tags)) for tags in v0_tags)
+        v0_strict = sum(bool(STRICT_ARTEFACT_TAGS & set(tags)) for tags in v0_tags)
         report["v0"] = {
             "rows": v0.rows,
             "anomalies": v0.anomalies,
@@ -242,6 +249,8 @@ def build_fa_report(
             "m1_episodes_per_day": _spread(per_day_v0),
             "m2_artefact_share": round(v0_artefact / len(v0.episodes), 4) if v0.episodes else None,
             "m2_artefact_episodes": v0_artefact,
+            "m2_artefact_share_without_phase_sum_skew":
+                round(v0_strict / len(v0.episodes), 4) if v0.episodes else None,
             "profile": "row-level detector before the backlog gate and the voltage baseline fix",
         }
         report["m6_v0_vs_v1"] = {
@@ -250,6 +259,9 @@ def build_fa_report(
                                   "v1_incidents": report["v1"]["m1_incidents_per_day"]["median"]},  # type: ignore[index]
             "m2_artefact_share": {"v0": report["v0"]["m2_artefact_share"],  # type: ignore[index]
                                   "v1": report["v1"]["m2_artefact_share"]},  # type: ignore[index]
+            "m2_artefact_share_without_phase_sum_skew": {
+                "v0": report["v0"]["m2_artefact_share_without_phase_sum_skew"],  # type: ignore[index]
+                "v1": report["v1"]["m2_artefact_share_without_phase_sum_skew"]},  # type: ignore[index]
             "note": "v0 đếm episode theo từng metric (gộp <= 60 s), v1 đếm incident đã gộp các metric",
         }
     return report
@@ -270,7 +282,8 @@ def render_markdown(report: Mapping[str, object]) -> str:
         f"- Incident: {v1['incidents_total']} (đủ ngưỡng báo: {v1['incidents_reportable']})",  # type: ignore[index]
         f"- M1 incident/ngày: {v1['m1_incidents_per_day']}",  # type: ignore[index]
         f"- M2 tỷ lệ gắn nhân tạo dữ liệu: {v1['m2_artefact_share']} "  # type: ignore[index]
-        f"({v1['m2_artefact_incidents']} incident); đây là tỷ lệ tự giải thích, không phải báo nhầm đã xác nhận",  # type: ignore[index]
+        f"({v1['m2_artefact_incidents']} incident); không tính phase_sum_skew: "  # type: ignore[index]
+        f"{v1['m2_artefact_share_without_phase_sum_skew']}. Đây là tỷ lệ tự giải thích, không phải báo nhầm đã xác nhận",  # type: ignore[index]
         f"- Tag: {v1['tag_counts']}",  # type: ignore[index]
         "",
         "## Review của người vận hành",
@@ -283,7 +296,8 @@ def render_markdown(report: Mapping[str, object]) -> str:
             "## v0 (mốc so sánh)",
             f"- Phát hiện: {v0['anomalies']}; trong dòng backlog: {v0['anomalies_in_backlog_rows']}",  # type: ignore[index]
             f"- Episode (gộp <= 60 s theo metric): {v0['episodes']}",  # type: ignore[index]
-            f"- M1 episode/ngày: {v0['m1_episodes_per_day']}; M2: {v0['m2_artefact_share']}",  # type: ignore[index]
+            f"- M1 episode/ngày: {v0['m1_episodes_per_day']}; M2: {v0['m2_artefact_share']} "  # type: ignore[index]
+            f"(không tính phase_sum_skew: {v0['m2_artefact_share_without_phase_sum_skew']})",  # type: ignore[index]
             "",
             "## So sánh v0 và v1 (M6)",
             f"- {report['m6_v0_vs_v1']}",  # type: ignore[index]

@@ -151,6 +151,9 @@ class ReportTests(_Run):
         report = self.report(v0=self.v0)
         self.assertEqual(report["v0"]["anomalies"], self.v0.anomalies)
         self.assertIn("m6_v0_vs_v1", report)
+        for side in ("v0", "v1"):
+            part = report[side]
+            self.assertLessEqual(part["m2_artefact_share_without_phase_sum_skew"], part["m2_artefact_share"])
         self.assertEqual(report["m6_v0_vs_v1"]["same_input_sha256"], self.result.input_sha256)
         for tag_run in self.result.detections:                       # v1 never scored a replayed row
             if tag_run.detection.status == "anomaly":
