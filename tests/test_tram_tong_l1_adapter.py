@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ems_ai import tram_tong_map  # noqa: E402
 from ems_ai.tram_tong_l1_adapter import (  # noqa: E402
+    annotate_delivery,
     observations_from_snapshot,
     series_from_snapshots,
 )
@@ -123,6 +124,33 @@ class L1AdapterTests(unittest.TestCase):
         series = series_from_snapshots(bodies, ["average_current_a"])
         dets = analyze_metric(series["average_current_a"], "average_current_a")
         self.assertEqual(dets[-1].status, "data_quality")
+
+class L1BacklogTests(unittest.TestCase):
+    def test_replayed_delivery_is_estimated_and_never_scored(self):
+        live = _snapshot(BASE, {"average_current_a": _entry("5.0")})
+        replay = {**live, "delivery": "backlog_suspected"}
+        self.assertEqual(observations_from_snapshot(live, ["average_current_a"])["average_current_a"].quality, "valid")
+        replayed = observations_from_snapshot(replay, ["average_current_a"])["average_current_a"]
+        self.assertEqual((replayed.quality, replayed.value), ("estimated", 5.0))
+        bodies = [_snapshot(BASE + timedelta(seconds=i), {"average_current_a": _entry("5.0")}) for i in range(35)]
+        bodies += [{**_snapshot(BASE + timedelta(seconds=35, milliseconds=i), {"average_current_a": _entry("99.0")}),
+                    "delivery": "backlog_suspected"} for i in range(5)]
+        series = series_from_snapshots(bodies, ["average_current_a"])
+        dets = analyze_metric(series["average_current_a"], "average_current_a")
+        self.assertTrue(all(d.status == "data_quality" for d in dets[35:]))
+
+    def test_annotate_delivery_follows_the_exporter_window_rule(self):
+        times = [BASE + timedelta(seconds=i) for i in range(10)]            # window 0: 10 records
+        times += [BASE + timedelta(seconds=10, milliseconds=i) for i in range(30)]  # window 1: 30 records
+        bodies = [_snapshot(t, {"average_current_a": _entry("5.0")}) for t in (times[0], times[12])]
+        labels = [b["delivery"] for b in annotate_delivery(bodies, times, window_messages=20)]
+        self.assertEqual(labels, ["live", "backlog_suspected"])
+        labels = [b["delivery"] for b in annotate_delivery(bodies, times, window_messages=30)]
+        self.assertEqual(labels, ["live", "live"])  # count must exceed the threshold
+        self.assertNotIn("delivery", bodies[0])  # input untouched
+        for bad in (0, True, 1.5):
+            with self.assertRaises(ValueError):
+                annotate_delivery(bodies, times, window_messages=bad)
 
 
 if __name__ == "__main__":

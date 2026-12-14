@@ -1,0 +1,31 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "ems-dq-event-v1",
+  "title": "ems-dq-event-v1 (draft, not an approved EMS contract)",
+  "description": "A run of readings, or a silence, that the cleaning stage did not score. Reported apart from anomaly events and never counted as a false alarm.",
+  "type": "object",
+  "required": ["schema", "dq_key", "type", "stream", "window_start", "window_end", "reason_code",
+               "rows_affected", "time_basis"],
+  "properties": {
+    "schema": {"const": "ems-dq-event-v1"},
+    "dq_key": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "type": {"enum": ["gap", "backlog_replay", "after_gap", "stale_words", "rejected_frame",
+                       "counter_jump", "low_coverage", "duplicate_timestamp"]},
+    "stream": {
+      "type": "object",
+      "required": ["source_id", "meter_id", "utility"],
+      "properties": {
+        "source_id": {"type": "string", "minLength": 1},
+        "meter_id": {"type": "string", "minLength": 1},
+        "utility": {"enum": ["electric", "water", "gas"]}
+      },
+      "additionalProperties": false
+    },
+    "window_start": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"},
+    "window_end": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"},
+    "reason_code": {"type": "string", "minLength": 1},
+    "rows_affected": {"type": "integer", "minimum": 0},
+    "time_basis": {"const": "received_at"}
+  },
+  "additionalProperties": false
+}

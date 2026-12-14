@@ -12,7 +12,9 @@ Quality mapping from the trust-annotated CSV columns:
     exporter marks ``after_gap`` rows because carried words may be stale after
     a suspected data loss, and ``no_full_frame_yet`` also hides any loss
     before the first full frame
-  - delivery/frame_type/ssf          -> kept as evidence, value still scored
+  - delivery ``backlog_suspected``   -> estimated (data_quality, abstain): the
+    broker replayed its queue, so the timestamp is the delivery time
+  - frame_type/ssf                   -> kept as evidence, value still scored
 
 Engineering thresholds below are grid-tolerance and nameplate defaults, NOT
 operator-approved plant limits. ponytail: hard bounds are placeholders; replace
@@ -31,11 +33,11 @@ from __future__ import annotations
 
 import argparse
 import collections
-import csv
+import dataclasses
 import sys
-from datetime import datetime
-from math import isfinite
 
+from .cleaning import PF_GATE_ON, PF_METRIC, clean_csv
+from .pipeline_config import CleaningConfig
 from .anomaly import (
     BaselineConfig,
     Observation,
@@ -48,6 +50,7 @@ from .anomaly import (
 
 # Trust-file columns that are not measurements. The plain CSV lacks these.
 TRUST_COLS = ("delivery", "trust", "frame_type", "seconds_since_full_frame")
+DELIVERY_BACKLOG = "backlog_suspected"
 
 # Model version strings travel into every detection for traceability.
 THRESHOLD_VERSION = "tramtong-threshold-draft-1"
@@ -120,8 +123,20 @@ GAP_RESET_SECONDS = 60.0
 # makes it swing wildly and over-flag. Gate it to ``missing`` below this current
 # so the detector abstains instead of scoring meter noise.
 PF_MIN_CURRENT_A = 1.0
-PF_GATE_METRIC = "total_power_factor"
-PF_GATE_ON = "average_current_a"
+PF_GATE_METRIC = PF_METRIC
+
+# The v0 profile: what this runner always did, written as the explicit cleaning
+# configuration that ``cleaning.py`` requires. phase_sum_* and counter_max_* only
+# feed context tags and energy deltas, which v0 does not use.
+V0_CLEANING = CleaningConfig(
+    gap_seconds=GAP_RESET_SECONDS,
+    pf_min_current_a=PF_MIN_CURRENT_A,
+    exclude_backlog=True,
+    phase_sum_tolerance=0.01,
+    phase_sum_min_kw=0.3,
+    counter_max_power_kw=2000.0,
+    frozen_metrics=(),
+)
 
 
 def _baseline_config(min_scale: float) -> BaselineConfig:
@@ -137,64 +152,36 @@ def _baseline_config(min_scale: float) -> BaselineConfig:
     )
 
 
-def _parse_ts(text: str) -> datetime:
-    return datetime.fromisoformat(text.replace("Z", "+00:00"))
-
-
-def _to_value(raw: str | None) -> float | None:
-    try:
-        value = float(raw)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    return value if isfinite(value) else None
-
-
 def read_all(
-    path: str, metrics: list[str], *, max_rows: int
+    path: str, metrics: list[str], *, max_rows: int, exclude_backlog: bool = True
 ) -> tuple[dict[str, list[Observation]], collections.Counter]:
     """Read every requested metric in one file pass into causal Observations.
 
-    Empty or non-finite values become ``missing`` so the detectors abstain
-    rather than invent a number. ``total_power_factor`` is additionally gated to
-    ``missing`` when ``average_current_a`` is below ``PF_MIN_CURRENT_A``, because
-    power factor is meaningless at near-zero load. When the ``trust`` column is
-    present, values on rows whose trust is not ``ok`` become ``estimated``, so
-    the detectors report data_quality instead of scoring possibly stale words.
-    The counter tallies delivery/frame context when the trust columns are
-    present. A file with more than ``max_rows`` data rows stops with an error.
+    Quality decisions come from the shared cleaning stage (``cleaning.py``)
+    with the v0 profile ``V0_CLEANING``. Empty or non-finite values become
+    ``missing`` so the detectors abstain rather than invent a number.
+    ``total_power_factor`` is gated to ``missing`` when ``average_current_a`` is
+    below ``PF_MIN_CURRENT_A``, because power factor is meaningless at
+    near-zero load. When the ``trust`` column is present, values on rows whose
+    trust is not ``ok`` become ``estimated``, so the detectors report
+    data_quality instead of scoring possibly stale words. The same holds for
+    rows with ``delivery=backlog_suspected`` unless ``exclude_backlog`` is False
+    (only for reproducing the pre-gating v0 counts): a replayed broker queue
+    carries delivery times, not measurement times, so those rows are never
+    scored and never enter the baseline history. The counter tallies
+    delivery/frame context when the trust columns are present. A file with more
+    than ``max_rows`` data rows stops with an error. A row whose timestamp is
+    not later than the last kept row is dropped as ``duplicate_timestamp`` (the
+    first one stays), exactly like the event pipeline, and counted in the
+    returned counter under ``dropped=duplicate_timestamp``. So ``analyze_metric``
+    only ever sees strictly increasing times from this reader and agrees with
+    ``IncrementalBaseline``.
     """
-    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
-        raise ValueError("max_rows must be a positive integer")
-    series: dict[str, list[Observation]] = {m: [] for m in metrics}
-    context: collections.Counter = collections.Counter()
-    with open(path, encoding="utf-8-sig", newline="") as fh:
-        reader = csv.DictReader(fh)
-        fields = reader.fieldnames or []
-        missing_cols = [m for m in metrics if m not in fields]
-        if missing_cols:
-            raise KeyError(f"metrics not in CSV columns: {missing_cols}")
-        has_trust = "delivery" in fields
-        has_trust_label = "trust" in fields
-        for count, row in enumerate(reader, start=1):
-            if count > max_rows:
-                raise ValueError(f"CSV holds more than max_rows={max_rows} data rows")
-            ts = _parse_ts(row["timestamp"])
-            if has_trust:
-                context[f"delivery={row.get('delivery')}"] += 1
-                context[f"frame={row.get('frame_type')}"] += 1
-            untrusted = has_trust_label and row.get("trust") != "ok"
-            current = _to_value(row.get(PF_GATE_ON)) if PF_GATE_ON in fields else None
-            for metric in metrics:
-                value = _to_value(row.get(metric))
-                if (metric == PF_GATE_METRIC and value is not None
-                        and (current is None or current < PF_MIN_CURRENT_A)):
-                    value = None  # gate: load too low for power factor to mean anything
-                quality = "valid" if value is not None else "missing"
-                if quality == "valid" and untrusted:
-                    quality = "estimated"  # exporter: carried words may be stale
-                series[metric].append(Observation(timestamp=ts, value=value, quality=quality))
-    return series, context
-
+    cleaning = dataclasses.replace(V0_CLEANING, exclude_backlog=exclude_backlog)
+    series, stats = clean_csv(path, metrics, cleaning, max_rows=max_rows, strict_order=True)
+    for reason, count in stats.rows_dropped.items():
+        stats.context[f"dropped={reason}"] += count
+    return series, stats.context
 
 def split_on_gaps(observations: list[Observation], gap_seconds: float) -> list[list[Observation]]:
     """Cut a series wherever consecutive timestamps are farther apart than the gap.
@@ -212,23 +199,60 @@ def split_on_gaps(observations: list[Observation], gap_seconds: float) -> list[l
     return segments
 
 
-def analyze_metric(observations, metric):
-    """Run the matching detector for one metric and return its detections.
+def detectors_for(metric):
+    """Detectors configured for a metric, threshold first.
+
+    Voltage metrics have both an engineering threshold rule and a baseline
+    entry. They used to run only the threshold rule, which left the baseline
+    configuration dead; now both run.
+    """
+    found = []
+    if metric in THRESHOLD_RULES:
+        found.append("threshold")
+    if metric in BASELINE_METRICS:
+        found.append("baseline")
+    return found
+
+
+def scan_plan(*, include_voltage_baseline=True):
+    """Ordered (metric, detector) pairs the runner scores.
+
+    ``include_voltage_baseline=False`` is the pre-fix v0 plan, kept only to
+    reproduce the counts measured before the configuration bug was fixed.
+    """
+    plan = [(metric, "threshold") for metric in THRESHOLD_RULES]
+    plan += [(metric, "baseline") for metric in BASELINE_METRICS
+             if include_voltage_baseline or metric not in THRESHOLD_RULES]
+    return plan
+
+
+def analyze_metric(observations, metric, detector=None):
+    """Run one detector for one metric and return its detections.
+
+    ``detector`` is ``"threshold"`` or ``"baseline"``. It may be omitted only for
+    a metric with exactly one detector; a voltage metric has two, so omitting
+    it raises ValueError instead of silently choosing one.
 
     Threshold rules are stateless per reading, so gaps are irrelevant. Baseline
     scoring carries history, so the series is split on long gaps and each
     segment scored independently.
     """
-    if metric in THRESHOLD_RULES:
+    available = detectors_for(metric)
+    if not available:
+        raise KeyError(f"no detector configured for metric {metric!r}")
+    if detector is None:
+        if len(available) > 1:
+            raise ValueError(f"metric {metric!r} has detectors {available}; pass detector=")
+        detector = available[0]
+    if detector not in available:
+        raise KeyError(f"metric {metric!r} has no {detector!r} detector")
+    if detector == "threshold":
         return detect_thresholds(observations, THRESHOLD_RULES[metric])
-    if metric in BASELINE_METRICS:
-        config = _baseline_config(BASELINE_METRICS[metric])
-        detections = []
-        for segment in split_on_gaps(observations, GAP_RESET_SECONDS):
-            detections.extend(detect_baseline_residuals(segment, config))
-        return detections
-    raise KeyError(f"no detector configured for metric {metric!r}")
-
+    config = _baseline_config(BASELINE_METRICS[metric])
+    detections = []
+    for segment in split_on_gaps(observations, GAP_RESET_SECONDS):
+        detections.extend(detect_baseline_residuals(segment, config))
+    return detections
 
 def summarize(detections):
     """Collapse a detection list into counts by status and severity."""
@@ -248,19 +272,19 @@ def _fmt_detection(d, metric):
 
 
 def run(path, max_report, max_rows):
-    metrics = list(THRESHOLD_RULES) + [m for m in BASELINE_METRICS if m not in THRESHOLD_RULES]
+    plan = scan_plan()
+    metrics = list(dict.fromkeys(metric for metric, _ in plan))
     total = collections.Counter()
     print(f"# Tram Tong anomaly report\nsource: {path}\n")
     series, context = read_all(path, metrics, max_rows=max_rows)
     if context:
         print("delivery/frame context:", dict(context), "\n")
-    for metric in metrics:
+    for metric, detector in plan:
         observations = series[metric]
-        detections = analyze_metric(observations, metric)
+        detections = analyze_metric(observations, metric, detector)
         status, severity = summarize(detections)
         total.update(status)
         anomalies = [d for d in detections if d.status == "anomaly"]
-        detector = "threshold" if metric in THRESHOLD_RULES else "baseline"
         print(f"## {metric} ({detector})")
         print(f"   rows={len(observations)} status={dict(status)} severity={dict(severity)}")
         if anomalies:
@@ -272,7 +296,6 @@ def run(path, max_report, max_rows):
         print()
     print("# totals by status:", dict(total))
     return 0
-
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Anomaly detection for Tram Tong Dien CSV")

@@ -229,6 +229,50 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--max-points", type=int, required=True)
     evaluate.add_argument("--value-domain", choices=("signed", "nonnegative"), required=True)
 
+    tramtong = commands.add_parser(
+        "tramtong-events",
+        help="run a Tram Tong CSV through cleaning, buckets, detector and write ems-event-v1 files",
+    )
+    tramtong.add_argument("--csv", type=Path, required=True)
+    tramtong.add_argument("--config", type=Path, required=True)
+    tramtong.add_argument("--max-rows", type=int, required=True)
+    tramtong.add_argument("--max-events", type=int, required=True)
+    tramtong.add_argument("--out-dir", type=Path, required=True)
+    tramtong.add_argument("--pipeline-version", help="40-hex commit; default is git HEAD of the current directory")
+    tramtong.add_argument("--previous-events", type=Path, help="events.jsonl of an earlier run to diff against")
+    tramtong.add_argument("--max-previous-lines", type=int)
+    tramtong.add_argument("--db", type=Path, help="ledger whose outbox stages the events")
+
+    fa = commands.add_parser(
+        "tramtong-fa-report",
+        help="false-alarm report for a Tram Tong CSV: tags, per-day counts, review metrics (no values)",
+    )
+    fa.add_argument("--csv", type=Path, required=True)
+    fa.add_argument("--config", type=Path, required=True)
+    fa.add_argument("--max-rows", type=int, required=True)
+    fa.add_argument("--out-dir", type=Path, required=True)
+    fa.add_argument("--min-day-coverage-hours", type=float, required=True,
+                    help="a local day counts as full with at least this many hours of usable buckets")
+    fa.add_argument("--pipeline-version", help="40-hex commit; default is git HEAD of the current directory")
+    fa.add_argument("--with-v0", action="store_true", help="also run the v0 row detector as the comparison baseline")
+    fa.add_argument("--reviews", type=Path, help="operator labels, one JSON object per line")
+    fa.add_argument("--max-review-lines", type=int)
+
+    base = commands.add_parser(
+        "baseline-run",
+        help="one run from a Tram Tong snapshot CSV to events, dq events, fa report and manifest.json",
+    )
+    base.add_argument("--csv", type=Path, required=True)
+    base.add_argument("--config", type=Path, required=True)
+    base.add_argument("--max-rows", type=int, required=True)
+    base.add_argument("--max-events", type=int, required=True)
+    base.add_argument("--out-dir", type=Path, required=True, help="must not exist or must be empty")
+    base.add_argument("--min-day-coverage-hours", type=float, required=True)
+    base.add_argument("--pipeline-version", help="40-hex commit; default is git HEAD of the current directory")
+    base.add_argument("--with-v0", action="store_true")
+    base.add_argument("--reviews", type=Path)
+    base.add_argument("--max-review-lines", type=int)
+
     model = commands.add_parser("model", help="show a stored forecast evaluation model card")
     model.add_argument("--db", type=Path, required=True)
     model.add_argument("--id", required=True)
@@ -591,6 +635,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                           "status": outcome.status,
                           "best_mae_model": outcome.best_mae_model}, ensure_ascii=False))
         return 0
+
+    if args.command == "tramtong-events":
+        from .tramtong_pipeline import run_cli
+
+        return run_cli(args, parser)
+
+    if args.command == "tramtong-fa-report":
+        from .fa_report import run_cli as run_fa_report
+
+        return run_fa_report(args, parser)
+
+    if args.command == "baseline-run":
+        import sys
+
+        from .baseline_run import run_cli as run_baseline
+
+        args.raw_argv = list(argv) if argv is not None else sys.argv[1:]
+        return run_baseline(args, parser)
 
     if args.command == "model":
         if not args.db.is_file():
