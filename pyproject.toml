@@ -12,6 +12,9 @@ dependencies = []
 
 [project.optional-dependencies]
 mqtt = ["paho-mqtt>=2.0,<3"]
+# Off-device exploration/visualization only. The core engine stays stdlib-only
+# for the Jetson runtime; nothing under src/ems_ai/ may import these.
+analysis = ["numpy>=1.26", "scikit-learn>=1.4", "matplotlib>=3.8"]
 
 [project.scripts]
 ems-ai = "ems_ai.cli:main"
