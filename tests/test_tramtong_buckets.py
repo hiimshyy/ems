@@ -144,17 +144,55 @@ class BucketTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             BucketBuilder.from_json(builder.to_json(), other, CLEANING)
 
-    def _energy_buckets(self, counter_at, *, count, step):
-        """Buckets of one synthetic run whose import counter is ``counter_at(row_index)``, at 80 kW."""
+    def _energy_rows(self, counter_at, *, count, step):
+        """Cleaned rows of one synthetic run whose import counter is ``counter_at(row_index)``."""
         rows = build_rows(count=count, step_seconds=step,
                           start=datetime(2026, 10, 28, 0, 0, tzinfo=timezone.utc))
         for i, row in enumerate(rows):
             row["active_energy_import_kwh"] = f"{counter_at(i):.4f}"
         with tempfile.TemporaryDirectory() as directory:
             path = write_csv(Path(directory) / "e.csv", rows)
-            cleaned = list(iter_clean_csv(path, STREAM_METRICS, CLEANING_80, CleaningStats(),
-                                          max_rows=count + 10, strict_order=True))
-        return list(build_buckets(cleaned, BUCKETS, CLEANING_80))
+            return list(iter_clean_csv(path, STREAM_METRICS, CLEANING_80, CleaningStats(),
+                                       max_rows=count + 10, strict_order=True))
+
+    def _energy_buckets(self, counter_at, *, count, step):
+        """Buckets of one synthetic run whose import counter is ``counter_at(row_index)``, at 80 kW."""
+        return list(build_buckets(self._energy_rows(counter_at, count=count, step=step),
+                                  BUCKETS, CLEANING_80))
+
+    def _assert_restore_matches_batch_at_every_row(self, cleaned):
+        batch = list(build_buckets(cleaned, BUCKETS, CLEANING_80))
+        for split in range(len(cleaned)):
+            builder = BucketBuilder(BUCKETS, CLEANING_80)
+            out = []
+            for i, row in enumerate(cleaned):
+                if i == split:
+                    builder = BucketBuilder.from_json(builder.to_json(), BUCKETS, CLEANING_80)
+                out.extend(builder.add(row))
+            out.extend(builder.flush())
+            self.assertEqual(out, batch, f"split at row {split}")
+        return batch
+
+    def test_counter_that_changed_mid_run_is_timed_from_its_last_change(self):
+        # Rows 30 s apart. The counter ticks +0.1 at row 10 (300 s) and then holds.
+        # Held 2070 s (rows 10 -> 79), then +30 kWh: 80 kW * 2070 s = 46 kWh allows it, although the
+        # bucket floor alone (20 kWh) and the time since the previous reading (30 s) would not.
+        long_hold = lambda i: 5.0 + 0.1 * (i >= 10) + 30.0 * (i >= 79)          # noqa: E731
+        batch = self._assert_restore_matches_batch_at_every_row(
+            self._energy_rows(long_hold, count=100, step=30.0))
+        self.assertEqual({b.energy_reason["active_energy_import_kwh"] for b in batch}, {None})
+        self.assertAlmostEqual(
+            max(b.energy_delta["active_energy_import_kwh"] for b in batch), 30.0, places=6)
+        # Ticks at row 40 (1200 s), held only 600 s (rows 40 -> 60), then +30 kWh. Timed from the
+        # first reading (1800 s) the ceiling would be 40 kWh and pass; timed from the last change it is
+        # the 900 s floor, 20 kWh, so one bucket is flagged.
+        short_hold = lambda i: 5.0 + 0.1 * (i >= 40) + 30.0 * (i >= 60)         # noqa: E731
+        batch = self._assert_restore_matches_batch_at_every_row(
+            self._energy_rows(short_hold, count=100, step=30.0))
+        reasons = [b.energy_reason["active_energy_import_kwh"] for b in batch]
+        self.assertEqual(reasons.count("counter_jump"), 1)
+        flagged = next(b for b in batch if b.energy_reason["active_energy_import_kwh"] == "counter_jump")
+        self.assertEqual(flagged.start, datetime(2026, 10, 28, 0, 30, tzinfo=timezone.utc))  # row 60 = 1800 s
 
     def test_counter_ticks_seconds_apart_are_not_a_power_spike_at_80_kw(self):
         # Ticks of 0.1 kWh one row (1 s) and two rows apart: judged over a pair, 80 kW allows
