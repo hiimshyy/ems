@@ -37,7 +37,7 @@ from .cleaning import (
 from .pipeline_config import BucketConfig, CleaningConfig
 
 
-STATE_VERSION = "tramtong-buckets-v1"
+STATE_VERSION = "tramtong-buckets-v2"
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -95,6 +95,8 @@ class BucketBuilder:
         self._last_index: int | None = None
         # last valid counter reading: name -> (timestamp, value)
         self._counter_prev: dict[str, tuple[datetime, float]] = {}
+        # counter name -> timestamp of the reading where its value last changed
+        self._counter_changed: dict[str, datetime] = {}
         # metric -> [value, run start, last valid timestamp] of the current unchanged run
         self._runs: dict[str, list] = {}
 
@@ -171,13 +173,18 @@ class BucketBuilder:
         previous = self._counter_prev.get(counter)
         if previous is not None:
             seconds = (row.timestamp - previous[0]).total_seconds()
-            delta, reason = counter_step(previous[1], value, seconds, self.cleaning)
+            since_change = (row.timestamp - self._counter_changed[counter]).total_seconds()
+            delta, reason = counter_step(
+                previous[1], value, seconds, self.cleaning,
+                since_change_seconds=since_change, min_window_seconds=self.config.bucket_seconds)
             entry = state["energy"][counter]
             if delta is None:
                 entry["reason"] = entry["reason"] or reason
             else:
                 entry["sum"] += delta
                 entry["steps"] += 1
+        if previous is None or value != previous[1]:
+            self._counter_changed[counter] = row.timestamp
         self._counter_prev[counter] = (row.timestamp, value)
 
     # -- closing ------------------------------------------------------------
@@ -230,6 +237,7 @@ class BucketBuilder:
             "last_index": self._last_index,
             "open": state,
             "counter_prev": {k: [_iso(v[0]), v[1]] for k, v in self._counter_prev.items()},
+            "counter_changed": {k: _iso(v) for k, v in self._counter_changed.items()},
             "runs": {k: [v[0], _iso(v[1]), _iso(v[2])] for k, v in self._runs.items()},
         }, separators=(",", ":"), allow_nan=False)
 
@@ -248,6 +256,9 @@ class BucketBuilder:
                 raise ValueError("stored bucket state does not match the configured metrics")
             builder._open = state
         builder._counter_prev = {k: (_ts(v[0]), v[1]) for k, v in body["counter_prev"].items()}  # type: ignore[misc]
+        builder._counter_changed = {k: _ts(v) for k, v in body["counter_changed"].items()}  # type: ignore[misc]
+        if set(builder._counter_changed) != set(builder._counter_prev):
+            raise ValueError("stored bucket state has counters without a change time")
         builder._runs = {k: [v[0], _ts(v[1]), _ts(v[2])] for k, v in body["runs"].items()}
         return builder
 

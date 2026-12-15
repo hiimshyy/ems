@@ -188,12 +188,20 @@ def phase_sum_skewed(total: float | None, phases: Sequence[float | None],
 
 
 def counter_step(previous: float | None, current: float | None, seconds: float,
-                 cfg: CleaningConfig) -> tuple[float | None, str | None]:
+                 cfg: CleaningConfig, *, since_change_seconds: float,
+                 min_window_seconds: float) -> tuple[float | None, str | None]:
     """R8: energy counter delta between two readings, or why it is invalid.
 
     Invalid when the counter went backwards, when the readings lie farther
     apart than ``gap_seconds`` (energy during a silence cannot be attributed),
-    or when the step exceeds what ``counter_max_power_kw`` allows in that time.
+    or when the step exceeds what ``counter_max_power_kw`` allows.
+
+    The ceiling is not judged over the pair of readings (``seconds``, at most
+    ``gap_seconds``). The counter moves in coarse steps and holds its value
+    between them, so a step is the energy of the whole time since the counter
+    last changed (``since_change_seconds``), and at least ``min_window_seconds``
+    (the bucket width) so that one rounding step seen a few seconds after the
+    previous one is not read as a power spike. The longest of the three is used.
     A missing reading gives no delta and no reason (it is a data_quality case).
     """
     if previous is None or current is None:
@@ -201,7 +209,8 @@ def counter_step(previous: float | None, current: float | None, seconds: float,
     if seconds <= 0 or seconds > cfg.gap_seconds:
         return None, REASON_COUNTER_JUMP
     delta = current - previous
-    if delta < 0 or delta > cfg.counter_max_power_kw * seconds / 3600.0:
+    window = max(seconds, since_change_seconds, min_window_seconds)
+    if delta < 0 or delta > cfg.counter_max_power_kw * window / 3600.0:
         return None, REASON_COUNTER_JUMP
     return delta, None
 

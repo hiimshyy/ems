@@ -1,6 +1,7 @@
 """Bucketing (S3): alignment, coverage, energy deltas, batch == incremental."""
 
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -30,6 +31,11 @@ BUCKETS = BucketConfig.from_mapping({
     "bucket_seconds": 900, "reference_rows_per_bucket": 30, "min_bucket_coverage": 0.5,
     "metrics": ["average_current_a", "total_active_power_kw"],
     "energy_counters": ["active_energy_import_kwh"],
+})
+CLEANING_80 = CleaningConfig.from_mapping({
+    "gap_seconds": 60.0, "pf_min_current_a": 1.0, "exclude_backlog": True,
+    "phase_sum_tolerance": 0.01, "phase_sum_min_kw": 0.3, "counter_max_power_kw": 80.0,
+    "frozen_metrics": [],
 })
 STEP = 30.0
 STREAM_METRICS = ["average_current_a", "total_active_power_kw", "active_energy_import_kwh"]
@@ -137,6 +143,48 @@ class BucketTests(unittest.TestCase):
         })
         with self.assertRaises(ValueError):
             BucketBuilder.from_json(builder.to_json(), other, CLEANING)
+
+    def _energy_buckets(self, counter_at, *, count, step):
+        """Buckets of one synthetic run whose import counter is ``counter_at(row_index)``, at 80 kW."""
+        rows = build_rows(count=count, step_seconds=step,
+                          start=datetime(2026, 10, 28, 0, 0, tzinfo=timezone.utc))
+        for i, row in enumerate(rows):
+            row["active_energy_import_kwh"] = f"{counter_at(i):.4f}"
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_csv(Path(directory) / "e.csv", rows)
+            cleaned = list(iter_clean_csv(path, STREAM_METRICS, CLEANING_80, CleaningStats(),
+                                          max_rows=count + 10, strict_order=True))
+        return list(build_buckets(cleaned, BUCKETS, CLEANING_80))
+
+    def test_counter_ticks_seconds_apart_are_not_a_power_spike_at_80_kw(self):
+        # Ticks of 0.1 kWh one row (1 s) and two rows apart: judged over a pair, 80 kW allows
+        # only 0.022 kWh per second; judged over the bucket they are ordinary.
+        buckets = self._energy_buckets(
+            lambda i: 5.0 + 0.1 * (i >= 100) + 0.1 * (i >= 102), count=240, step=1.0)
+        self.assertEqual(len(buckets), 1)
+        self.assertIsNone(buckets[0].energy_reason["active_energy_import_kwh"])
+        self.assertAlmostEqual(buckets[0].energy_delta["active_energy_import_kwh"], 0.2, places=6)
+
+    def test_counter_ceiling_counts_time_since_the_counter_last_changed(self):
+        # Held for the first 129 rows (3870 s), then +30 kWh: below 80 kW * 3870 s = 86 kWh.
+        held = self._energy_buckets(lambda i: 5.0 + 30.0 * (i >= 129), count=130, step=30.0)
+        self.assertEqual(held[-1].energy_reason["active_energy_import_kwh"], None)
+        self.assertAlmostEqual(held[-1].energy_delta["active_energy_import_kwh"], 30.0, places=6)
+        # Held only 600 s, then +30 kWh: above 80 kW * 900 s = 20 kWh, so the bucket is flagged.
+        fast = self._energy_buckets(lambda i: 5.0 + 30.0 * (i >= 20), count=60, step=30.0)
+        reasons = [b.energy_reason["active_energy_import_kwh"] for b in fast]
+        self.assertEqual(reasons[0], "counter_jump")
+        self.assertEqual(reasons.count("counter_jump"), 1)
+
+    def test_state_from_before_the_change_time_was_tracked_is_refused(self):
+        builder = BucketBuilder(BUCKETS, CLEANING)
+        builder.add(self.rows[0])
+        old = json.loads(builder.to_json())
+        old["state_version"] = "tramtong-buckets-v1"
+        old.pop("counter_changed")
+        with self.assertRaises(ValueError):
+            BucketBuilder.from_json(json.dumps(old), BUCKETS, CLEANING)
+        self.assertIn("counter_changed", json.loads(builder.to_json()))
 
     def test_low_coverage_span_when_no_metric_is_valid(self):
         start = datetime(2026, 10, 28, 0, 0, tzinfo=timezone.utc)
