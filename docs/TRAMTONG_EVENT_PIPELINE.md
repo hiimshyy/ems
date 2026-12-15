@@ -44,7 +44,7 @@ Không có biến này, hai test cũ và hai test mới cần CSV thật sẽ b�
 
 1. `detected_at` của sự kiện là thời điểm cuối dữ liệu đã xử lý, không phải giờ máy, để cùng đầu vào cho cùng byte đầu ra.
 2. `episode_gap_seconds` và `incident_gap_seconds` đang là 7200 s (theo Research: gộp ≤ 8 bucket). Spec của Analyst nêu 300 s cho bucket 1 phút.
-3. `counter_max_power_kw` = 80 kW (anh Sỹ chốt 15/12/2026, thay giá trị giữ chỗ 2000 kW) dùng để loại bước đếm kWh phi vật lý. Chưa ghi căn cứ (CT, định mức đồng hồ hay tải thực đo); cần ghi nguồn để người vận hành kiểm lại.
+3. `counter_max_power_kw` = 80 kW (anh Sỹ chốt 15/12/2026, thay giá trị giữ chỗ 2000 kW) dùng để loại bước đếm kWh phi vật lý, tính trên thời gian kể từ lần bộ đếm đổi giá trị trước đó (tối thiểu bằng độ rộng bucket), không tính trên từng cặp lần đọc (`docs/EMS_DATA_CONTRACT_V1.md`, R8). Chưa ghi căn cứ (CT, định mức đồng hồ hay tải thực đo); cần ghi nguồn để người vận hành kiểm lại.
 4. Nhãn T6 `phase_sum_skew` có ở khoảng 4 % dòng nên gần như mọi cửa sổ 15 phút đều dính. Báo cáo ghi cả tỷ lệ có và không tính T6.
 5. `review-observation` hiện gắn với bucket của báo cáo engine, không dùng được cho incident trạm tổng. Báo cáo nhận file nhãn riêng ở trên.
 6. Giờ địa phương UTC+7 vẫn là giả định (`docs/DECISIONS.md`, câu hỏi 8).

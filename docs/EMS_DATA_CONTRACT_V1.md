@@ -74,11 +74,13 @@ Mỗi dòng đọc nhận **một** trạng thái chất lượng và **một** 
 | R5 | `pf_low_load` | Dòng trung bình dưới `pf_min_current_a` | PF thành `missing` |
 | R6 | `duplicate_timestamp` | Timestamp trùng hoặc lùi so với dòng giữ cuối cùng | Giữ dòng đầu, bỏ và đếm các dòng sau, ở mọi runner |
 | R7 | `rejected_frame` | Frame bị bộ ánh xạ từ chối, bản tin trạng thái gateway | Bỏ khỏi chấm điểm; word đang giữ thành `stale` đến full frame kế tiếp |
-| R8 | `counter_jump` | Bộ đếm giảm, hoặc bước qua khoảng trống, hoặc vượt trần vật lý theo `counter_max_power_kw` | Delta năng lượng của bucket không hợp lệ |
+| R8 | `counter_jump` | Bộ đếm giảm, hoặc hai lần đọc cách nhau quá `gap_seconds`, hoặc bước tăng vượt `counter_max_power_kw` × thời gian (xem dưới bảng) | Delta năng lượng của bucket không hợp lệ |
 | R9 | `phase_sum_skew` | P tổng lệch tổng P ba pha quá dung sai | Chỉ là **tag ngữ cảnh**, không loại dòng |
 | R10 | `frozen_register` | Thanh ghi không đổi suốt nhiều ngày | Không được cấu hình làm đầu vào của detector |
 
-Ngoài ra bucket có độ phủ dưới `min_bucket_coverage` mang mã `low_coverage` và không bao giờ vào detector. `counter_max_power_kw` = 80 kW trong hai file cấu hình mẫu là giá trị anh Sỹ chốt ngày 15/12/2026, thay cho giá trị giữ chỗ 2000 kW trước đó. Căn cứ (CT, công suất định mức đồng hồ hay tải thực đo) chưa được ghi lại. Bước đếm kWh vượt 80 kW × thời gian giữa hai bản tin bị loại theo R8.
+Ngoài ra bucket có độ phủ dưới `min_bucket_coverage` mang mã `low_coverage` và không bao giờ vào detector. `counter_max_power_kw` = 80 kW trong hai file cấu hình mẫu là giá trị anh Sỹ chốt ngày 15/12/2026, thay cho giá trị giữ chỗ 2000 kW trước đó. Căn cứ (CT, công suất định mức đồng hồ hay tải thực đo) chưa được ghi lại.
+
+Quy tắc trần của R8 (từ 15/12/2026): bộ đếm kWh nhảy theo nấc 0,1 kWh và giữ nguyên giá trị giữa hai nấc (đo trên CSV 16 ngày, cả nhập và xuất). Vì vậy bước tăng được so với `counter_max_power_kw` × **thời gian dài nhất** trong ba khoảng: giữa hai lần đọc, từ lần bộ đếm đổi giá trị trước đó, và độ rộng bucket (`bucket_seconds`). Không còn so trên từng cặp lần đọc, vì một nấc 0,1 kWh thấy sau vài giây sẽ bị đọc nhầm thành công suất vượt 80 kW. Quy tắc "hai lần đọc cách nhau quá `gap_seconds`" giữ nguyên.
 
 ## 6. Chỗ còn thiếu của hợp đồng đầu vào
 
