@@ -10,7 +10,7 @@ Mục đích: giúp anh Sỹ chọn cấu hình. **Chưa có nhãn của ngườ
 | Gộp episode / incident | 7200 s / 7200 s | 300 s / 300 s |
 | Lịch sử baseline, tối thiểu, ngắt khi mất | 96 / 24 / 2 bucket (24 h, 6 h, 30 phút) | 1440 / 360 / 30 bucket (cùng 24 h, 6 h, 30 phút) |
 | Số bucket liên tiếp để báo | 2 (30 phút) | 30 (30 phút) |
-| Giữ nguyên ở cả hai | ngưỡng 3,5 / 6 / 10, sàn thang, flatline 600 s, `counter_max_power_kw` 2000 (giữ chỗ, chưa đổi), mức báo từ medium |
+| Giữ nguyên ở cả hai | ngưỡng 3,5 / 6 / 10, sàn thang, flatline 600 s, `counter_max_power_kw` 80 (anh Sỹ chốt 15/12/2026, thay giá trị giữ chỗ 2000), mức báo từ medium |
 
 Spec chỉ nêu bucket 60 s, `min_readings_per_bucket` 5 và gộp 300 s. Các số bucket của baseline và số bucket liên tiếp không có trong spec; tôi quy đổi sang cùng khoảng thời gian thực với cấu hình hiện tại để so sánh chỉ khác độ phân giải và khoảng gộp. Nếu giữ nguyên 2 bucket liên tiếp (tức 2 phút) ở bucket 60 s thì ra 72 incident, 30 từ mức medium (khoảng 2/ngày); chạy riêng, cấu hình đó không được đưa vào repo.
 

@@ -78,7 +78,7 @@ Mỗi dòng đọc nhận **một** trạng thái chất lượng và **một** 
 | R9 | `phase_sum_skew` | P tổng lệch tổng P ba pha quá dung sai | Chỉ là **tag ngữ cảnh**, không loại dòng |
 | R10 | `frozen_register` | Thanh ghi không đổi suốt nhiều ngày | Không được cấu hình làm đầu vào của detector |
 
-Ngoài ra bucket có độ phủ dưới `min_bucket_coverage` mang mã `low_coverage` và không bao giờ vào detector. `counter_max_power_kw` = 2000 kW trong file cấu hình mẫu là **giá trị giữ chỗ**, chưa có giá trị theo CT thật.
+Ngoài ra bucket có độ phủ dưới `min_bucket_coverage` mang mã `low_coverage` và không bao giờ vào detector. `counter_max_power_kw` = 80 kW trong hai file cấu hình mẫu là giá trị anh Sỹ chốt ngày 15/12/2026, thay cho giá trị giữ chỗ 2000 kW trước đó. Căn cứ (CT, công suất định mức đồng hồ hay tải thực đo) chưa được ghi lại. Bước đếm kWh vượt 80 kW × thời gian giữa hai bản tin bị loại theo R8.
 
 ## 6. Chỗ còn thiếu của hợp đồng đầu vào
 
