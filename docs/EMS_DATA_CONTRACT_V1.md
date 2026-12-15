@@ -74,11 +74,18 @@ Mỗi dòng đọc nhận **một** trạng thái chất lượng và **một** 
 | R5 | `pf_low_load` | Dòng trung bình dưới `pf_min_current_a` | PF thành `missing` |
 | R6 | `duplicate_timestamp` | Timestamp trùng hoặc lùi so với dòng giữ cuối cùng | Giữ dòng đầu, bỏ và đếm các dòng sau, ở mọi runner |
 | R7 | `rejected_frame` | Frame bị bộ ánh xạ từ chối, bản tin trạng thái gateway | Bỏ khỏi chấm điểm; word đang giữ thành `stale` đến full frame kế tiếp |
-| R8 | `counter_jump` | Bộ đếm giảm, hoặc bước qua khoảng trống, hoặc vượt trần vật lý theo `counter_max_power_kw` | Delta năng lượng của bucket không hợp lệ |
+| R8 | `counter_jump` | Bộ đếm giảm, hoặc hai lần đọc cách nhau quá `gap_seconds`, hoặc bước tăng vượt `counter_max_power_kw` × thời gian (xem dưới bảng) | Delta năng lượng của bucket không hợp lệ |
 | R9 | `phase_sum_skew` | P tổng lệch tổng P ba pha quá dung sai | Chỉ là **tag ngữ cảnh**, không loại dòng |
 | R10 | `frozen_register` | Thanh ghi không đổi suốt nhiều ngày | Không được cấu hình làm đầu vào của detector |
 
-Ngoài ra bucket có độ phủ dưới `min_bucket_coverage` mang mã `low_coverage` và không bao giờ vào detector. `counter_max_power_kw` = 2000 kW trong file cấu hình mẫu là **giá trị giữ chỗ**, chưa có giá trị theo CT thật.
+Ngoài ra bucket có độ phủ dưới `min_bucket_coverage` mang mã `low_coverage` và không bao giờ vào detector. `counter_max_power_kw` = 80 kW trong hai file cấu hình mẫu là giá trị anh Sỹ chốt ngày 15/12/2026, thay cho giá trị giữ chỗ 2000 kW trước đó. Căn cứ (CT, công suất định mức đồng hồ hay tải thực đo) chưa được ghi lại.
+
+Quy tắc trần của R8 (từ 15/12/2026): bộ đếm kWh nhảy theo nấc 0,1 kWh và giữ nguyên giá trị giữa hai nấc (đo trên CSV 16 ngày, cả nhập và xuất). Vì vậy bước tăng được so với `counter_max_power_kw` × **thời gian dài nhất** trong ba khoảng: giữa hai lần đọc, từ lần bộ đếm đổi giá trị trước đó, và độ rộng bucket (`bucket_seconds`). Không còn so trên từng cặp lần đọc, vì một nấc 0,1 kWh thấy sau vài giây sẽ bị đọc nhầm thành công suất vượt 80 kW. Quy tắc "hai lần đọc cách nhau quá `gap_seconds`" giữ nguyên.
+
+Ba điểm cần biết khi đọc R8:
+1. "Lần bộ đếm đổi giá trị trước đó" là lần đọc đầu tiên thấy giá trị mới, không phải thời điểm đổi thật. Lần đọc đầu tiên của một bộ đếm lấy chính nó làm mốc.
+2. Do sàn `bucket_seconds`, trần của một bước là `counter_max_power_kw` × `bucket_seconds` (80 kW × 900 s = 20 kWh với bucket 15 phút; 1,33 kWh với bucket 60 giây), kể cả khi các bước đến liên tiếp. R8 vì thế bắt bước nhảy phi vật lý, **không** kiểm công suất duy trì: bộ đếm tăng 15 kWh mỗi 30 giây (khoảng 1800 kW) không bị cờ. Kiểm tổng delta của bucket so với `counter_max_power_kw` × `bucket_seconds` chưa làm; trên CSV 16 ngày tổng lớn nhất ở bucket 15 phút bằng 0,28 trần (số của EMS QA), nên cấu hình 15 phút sẽ không thêm cờ. Anh Sỹ quyết có thêm hay không.
+3. Cờ `counter_jump` còn lại trên CSV 16 ngày (109) đều do quy tắc khoảng trống, kể cả khi trần đặt rất lớn. Một cờ nằm ở bucket liền sau khoảng trống: các dòng ngay sau khoảng trống mang `trust=after_gap` và không được tính, nên lần đọc hợp lệ đầu tiên (cách lần trước khoảng trống 461 giây) rơi sang bucket kế tiếp.
 
 ## 6. Chỗ còn thiếu của hợp đồng đầu vào
 

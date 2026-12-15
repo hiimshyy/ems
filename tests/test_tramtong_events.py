@@ -227,8 +227,8 @@ class ConfigFileTests(unittest.TestCase):
         self.assertEqual((spec.buckets.bucket_seconds, spec.grouping.episode_gap_seconds,
                           spec.grouping.incident_gap_seconds), (60, 300.0, 300.0))
         self.assertEqual(spec.buckets.min_bucket_coverage * spec.buckets.reference_rows_per_bucket, 5)
-        self.assertEqual(spec.cleaning, current.cleaning)                 # counter_max_power_kw unchanged
-        self.assertEqual(spec.cleaning.counter_max_power_kw, 2000.0)
+        self.assertEqual(spec.cleaning, current.cleaning)                 # same cleaning in both examples
+        self.assertEqual(spec.cleaning.counter_max_power_kw, 80.0)
         for name in ("watch_score", "medium_score", "high_score", "min_scale_absolute", "flatline_seconds"):
             self.assertEqual(getattr(spec.detector, name), getattr(current.detector, name), name)
         # the same wall-clock spans, counted in 60-second buckets instead of 900-second ones

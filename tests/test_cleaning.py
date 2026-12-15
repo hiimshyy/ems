@@ -111,11 +111,35 @@ class RuleTests(unittest.TestCase):
 
     def test_counter_step_rejects_regress_gap_and_impossible_jump(self):
         cfg = _cfg()
-        self.assertEqual(counter_step(10.0, 10.5, 30.0, cfg), (0.5, None))
-        self.assertEqual(counter_step(10.0, 9.9, 30.0, cfg), (None, "counter_jump"))
-        self.assertEqual(counter_step(10.0, 10.5, 61.0, cfg), (None, "counter_jump"))   # across a gap
-        self.assertEqual(counter_step(10.0, 10.0 + 2000.0 / 120 + 0.01, 30.0, cfg), (None, "counter_jump"))
-        self.assertEqual(counter_step(None, 10.0, 30.0, cfg), (None, None))
+        # No extra span: the judged window is the pair of readings, as before.
+        def step(previous, current, seconds):
+            return counter_step(previous, current, seconds, cfg, since_change_seconds=0.0,
+                                min_window_seconds=0.0)
+        self.assertEqual(step(10.0, 10.5, 30.0), (0.5, None))
+        self.assertEqual(step(10.0, 9.9, 30.0), (None, "counter_jump"))
+        self.assertEqual(step(10.0, 10.5, 61.0), (None, "counter_jump"))   # across a gap
+        self.assertEqual(step(10.0, 10.0 + 2000.0 / 120 + 0.01, 30.0), (None, "counter_jump"))
+        self.assertEqual(step(None, 10.0, 30.0), (None, None))
+
+    def test_counter_ceiling_is_judged_over_the_longer_span_not_the_pair(self):
+        cfg = _cfg(counter_max_power_kw=80.0)
+
+        def step(previous, current, seconds, since, floor):
+            return counter_step(previous, current, seconds, cfg, since_change_seconds=since,
+                                min_window_seconds=floor)
+        # One 0.1 kWh tick seen 2 s after the previous tick, readings 1 s apart: the pair alone
+        # allows 80 kW * 1 s = 0.022 kWh. The bucket-width floor accepts it.
+        self.assertEqual(step(5.0, 5.0 + 0.1, 1.0, 2.0, 0.0), (None, "counter_jump"))
+        accepted, reason = step(5.0, 5.0 + 0.1, 1.0, 2.0, 900.0)
+        self.assertIsNone(reason)
+        self.assertAlmostEqual(accepted, 0.1)
+        # Held for 1 h, then 30 kWh: 80 kW over the hour allows 80 kWh, so it is physical.
+        self.assertEqual(step(5.0, 35.0, 30.0, 3600.0, 900.0), (30.0, None))
+        # The same 30 kWh after only 10 min held is above 80 kW * 900 s = 20 kWh.
+        self.assertEqual(step(5.0, 35.0, 30.0, 600.0, 900.0), (None, "counter_jump"))
+        # The gap and regress rules do not depend on the span.
+        self.assertEqual(step(5.0, 5.1, 61.0, 3600.0, 900.0), (None, "counter_jump"))
+        self.assertEqual(step(5.0, 4.9, 30.0, 3600.0, 900.0), (None, "counter_jump"))
 
 
 class CsvStageTests(unittest.TestCase):

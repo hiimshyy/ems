@@ -134,7 +134,7 @@ V0_CLEANING = CleaningConfig(
     exclude_backlog=True,
     phase_sum_tolerance=0.01,
     phase_sum_min_kw=0.3,
-    counter_max_power_kw=2000.0,
+    counter_max_power_kw=80.0,
     frozen_metrics=(),
 )
 
