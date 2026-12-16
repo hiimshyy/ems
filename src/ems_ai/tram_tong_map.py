@@ -163,12 +163,13 @@ def _parse_utc(value: object) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def validate_cached_words(words: object) -> dict[str, int]:
+def validate_cached_words(words: object, documented_keys: frozenset[str] = DOCUMENTED_KEYS
+                          ) -> dict[str, int]:
     if not isinstance(words, Mapping):
         raise ValueError("register cache state must hold a words object")
     result: dict[str, int] = {}
     for key, value in words.items():
-        if key not in DOCUMENTED_KEYS or not is_register_word(value):
+        if key not in documented_keys or not is_register_word(value):
             raise ValueError("register cache state holds an invalid word")
         result[key] = value
     return result
@@ -204,8 +205,10 @@ class RegisterCache:
         }
 
     @classmethod
-    def from_state_body(cls, body: Mapping[str, object]) -> "RegisterCache":
-        words = validate_cached_words(body.get("words"))
+    def from_state_body(cls, body: Mapping[str, object],
+                        documented_keys: frozenset[str] = DOCUMENTED_KEYS) -> "RegisterCache":
+        """Restore a saved cache; ``documented_keys`` is the key set of the station that saved it."""
+        words = validate_cached_words(body.get("words"), documented_keys)
         refreshed = body.get("refreshed_since_reset")
         if (not isinstance(refreshed, list)
                 or any(key not in words for key in refreshed)):

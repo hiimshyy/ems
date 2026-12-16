@@ -2,7 +2,7 @@
 
 Tài liệu mô tả **đầu vào** của AI (gateway → Jetson). Định dạng **đầu ra** nằm ở [EMS_EVENT_V1.md](EMS_EVENT_V1.md). Đây là bản nháp, chưa được IoT hoặc EMS duyệt; những chỗ còn thiếu ở mục 6.
 
-Nguồn: mục 2 của spec EMS Analyst (W6, 07/12/2026), đối chiếu với [MQTT_CONTRACT_DRAFT.md](MQTT_CONTRACT_DRAFT.md), [DECISIONS.md](DECISIONS.md), `elect_register_map.md`, `modbus_register_map_water_gas.md`, `src/ems_ai/tram_tong_map.py`, `scripts/export_water_gas_csv.py` và báo cáo review snapshot 13/11 (`.agents/tasks/tram-tong-snapshot-20261113-1653-review.md`, thư mục `.agents/` không nằm trong git). Văn bản spec gốc nằm ở thư mục làm việc của EMS Analyst, không nằm trong repo. Số đo ghi ở đây là số đếm, tỷ lệ và tên metric; **không có giá trị đo thô**. Giờ trong tài liệu là UTC trừ khi ghi rõ.
+Nguồn: mục 2 của spec EMS Analyst (W6, 07/12/2026), đối chiếu với [MQTT_CONTRACT_DRAFT.md](MQTT_CONTRACT_DRAFT.md), [DECISIONS.md](DECISIONS.md), `elect_register_map.md`, `modbus_register_map_water_gas.md`, `src/ems_ai/tram_tong_map.py`, `src/ems_ai/water_gas_map.py`, `scripts/export_water_gas_csv.py` và báo cáo review snapshot 13/11 (`.agents/tasks/tram-tong-snapshot-20261113-1653-review.md`, thư mục `.agents/` không nằm trong git). Văn bản spec gốc nằm ở thư mục làm việc của EMS Analyst, không nằm trong repo. Số đo ghi ở đây là số đếm, tỷ lệ và tên metric; **không có giá trị đo thô**. Giờ trong tài liệu là UTC trừ khi ghi rõ.
 
 ## 1. Quy ước chung cho cả ba utility
 
@@ -44,7 +44,7 @@ Metric **không** dùng cho phát hiện (`frozen_register`): `daily_max_active_
 | `water_flow_rate_m3h` (m³/h) | `a3874`, `a3875` | float32 CDAB | khớp tài liệu IoT |
 | `water_total_volume_m3` (m³) | `a2610`, `a2611` | float32 CDAB | Map IoT ghi sai kiểu (uint). Kiểm chéo tỷ lệ với tích phân lưu lượng là 1,000 trong 32 phút |
 
-Tần suất khoảng 1 bản tin/giây cho mỗi `ADDR`; chu kỳ full frame đo được 30,00 phút. Dữ liệu thật: bốn lần thu ngày 30/10, 31/10, 02/11 và 04/11, mỗi lần 15 đến 40 phút. **Chưa có mapper trong `src/`** (không có kết quả cho `PUMP001`). Spec chỉ nhận Trạm tổng `ADDR=1`; Nước đã thấy `ADDR` từ 1 đến 7.
+Tần suất khoảng 1 bản tin/giây cho mỗi `ADDR`; chu kỳ full frame đo được 30,00 phút. Dữ liệu thật: bốn lần thu ngày 30/10, 31/10, 02/11 và 04/11, mỗi lần 15 đến 40 phút. Mapper `src/ems_ai/water_gas_map.py` (16/12/2026) đưa Nước, LNG và CNG `ADDR=1` vào L1 của `decode-l1`; phát hiện bất thường cho Nước/Khí chưa làm. Spec chỉ nhận Trạm tổng `ADDR=1`; Nước đã thấy `ADDR` từ 1 đến 7.
 
 ## 4. Khí: LNG `GAS001` và CNG `GAS002`, `ADDR=1`
 
@@ -93,7 +93,7 @@ Ba điểm cần biết khi đọc R8:
 | --- | --- | --- | --- |
 | G1 | Timestamp đo (payload không có) | Cửa sổ, dự báo và độ trễ phát hiện đều dùng `received_at`; sau mất kết nối thì lệch (giao bù) | IoT. Trong lúc chờ, mọi sự kiện ghi `time_basis=received_at` |
 | G2 | Dữ liệu Nước/Khí đủ dài (mới khoảng 125 phút tổng cộng) | Không có baseline thống kê, không dự báo được | Anh Sỹ: thu ít nhất 7 ngày |
-| G3 | Mapper Nước/LNG/CNG trong `decode-l1` | Không có L1 cho Nước/Khí | Coder (task C8) |
+| G3 | ~~Mapper Nước/LNG/CNG trong `decode-l1`~~ Đã có `water_gas_map.py` (16/12/2026). Còn chờ IoT xác nhận mã hóa và đơn vị (word order, m³/s, Pa) bằng văn bản | L1 Nước/Khí có, nhưng encoding vẫn là phát hiện của PoC | Coder (xong phần mã), IoT (xác nhận) |
 | G4 | Ngưỡng vận hành (điện áp, tần số, nhiệt độ) do kỹ sư vận hành duyệt | Ngưỡng hiện là giá trị giữ chỗ (`tramtong_anomaly.py`) | Anh Sỹ và bộ phận vận hành |
 | G5 | Ngữ nghĩa cửa sổ sự kiện, vòng đời `open/update/close/retract`, khóa sự kiện xuyên báo cáo, đích nhận (API hay MQTT) | Đầu ra chưa thể gửi EMS | EMS |
 | G6 | Chu kỳ full frame Nước/Khí chưa xác nhận (Nước đo được 30,00 phút, Khí suy ra) | Việc tính `trust` cho Nước/Khí | IoT |
