@@ -2,8 +2,9 @@
 
 Same snapshot algorithm as ``tram_tong_map`` (see its docstring for the word
 cache, anchor, suspected data loss and provenance rules), applied to three more
-topics. The differences, all taken from the IoT register map and the PoC
-cross-check in ``docs/MQTT_CONTRACT_DRAFT.md``:
+topics. The differences come from the IoT register map as corrected by the PoC
+cross-check against real payloads in ``docs/MQTT_CONTRACT_DRAFT.md`` (the IoT
+map has the wrong type for the water and CNG totals):
 
 * ``ADDR`` is a JSON **integer** here (a string on the electric topic). Only
   ``ADDR == 1`` is mapped. A readable frame for another ``ADDR`` (or none)
@@ -128,7 +129,8 @@ class Station:
         addr = payload.get("ADDR")
         if isinstance(addr, bool) or not isinstance(addr, int) or addr != ADDR:
             return FrameMapping("register_address_not_mapped", "ADDR", cache, None)
-        full = sum(1 for key in payload if key.isdigit()) >= FULL_FRAME_MIN_PLAIN_KEYS
+        plain_keys = sum(1 for key in payload if key.isascii() and key.isdigit())
+        full = plain_keys >= FULL_FRAME_MIN_PLAIN_KEYS
         collected: dict[str, int] = {}
         ignored = 0
         for key, value in payload.items():

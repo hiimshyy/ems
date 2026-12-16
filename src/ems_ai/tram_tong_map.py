@@ -137,7 +137,11 @@ def float32_text(high: int, low: int) -> str | None:
         return None
     for digits in range(1, 10):
         text = f"{value:.{digits}g}"
-        if struct.pack(">f", float(text)) == packed:
+        try:
+            repacked = struct.pack(">f", float(text))
+        except OverflowError:
+            continue  # a short text just above the largest float32 cannot round-trip
+        if repacked == packed:
             return format(Decimal(text), "f")
     return format(Decimal(repr(value)), "f")
 

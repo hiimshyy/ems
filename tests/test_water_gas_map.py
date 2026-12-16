@@ -66,6 +66,13 @@ def _words(station) -> dict[str, int]:
             **_cdab(("a32677", "a32678"), 5.5)}
 
 
+# Literal identity of each station, so a swapped source_id/device_id/topic cannot hide.
+IDENTITY = {
+    "nuoc-tong": ("iwoclouddat/DAT/DAT_COMMON_0000/PUMP001/r", "PUMP001", "nuoc_tong"),
+    "lng-tong": ("iwoclouddat/DAT/DAT_COMMON_0000/GAS001/r", "GAS001", "lng_tong"),
+    "cng-tong": ("iwoclouddat/DAT/DAT_COMMON_0000/GAS002/r", "GAS002", "cng_tong"),
+}
+
 EXPECTED = {
     WATER: {"water_flow_rate_m3h": "12.5", "water_total_volume_m3": "1000.25"},
     LNG: {"lng_actual_flow_rate_m3h": "450", "lng_normal_flow_rate_nm3h": "900",
@@ -102,6 +109,8 @@ class RegisterMapTests(unittest.TestCase):
         self.assertEqual(len({s.topic for s in STATIONS} | {tram_tong_map.TOPIC}), 4)
         self.assertEqual({s.topic.split("/")[-2] for s in STATIONS}, {"PUMP001", "GAS001", "GAS002"})
         self.assertEqual(len({s.cache_stream_key() for s in STATIONS}), 3)
+        self.assertEqual({s.label: (s.topic, s.source_id, s.device_id) for s in STATIONS}, IDENTITY)
+        self.assertEqual(water_gas_map.STATIONS_BY_TOPIC, {s.topic: s for s in STATIONS})
 
     def test_full_frame_decodes_every_value_in_its_final_unit(self):
         for station in STATIONS:
@@ -112,6 +121,7 @@ class RegisterMapTests(unittest.TestCase):
                 self.assertEqual(body["snapshot"]["status"], SNAPSHOT_COMPLETE)
                 self.assertEqual((body["frame_type"], body["addr"], body["observed_at"]),
                                  ("full", 1, None))
+                self.assertEqual((body["source_id"], body["device_id"]), IDENTITY[station.label][1:])
                 self.assertEqual({k: v["value"] for k, v in body["parameters"].items()},
                                  EXPECTED[station])
                 self.assertTrue(all(v["words"] == WORDS_IN_MESSAGE
@@ -182,6 +192,40 @@ class RegisterMapTests(unittest.TestCase):
         healed = _map(LNG, _full(LNG), after.cache, 8)
         self.assertEqual((healed.body["snapshot"]["status"], healed.body["snapshot"]["suspected_loss"]),
                          (SNAPSHOT_COMPLETE, None))
+
+    def test_a_loss_before_the_first_full_frame_leaves_words_carried_not_stale(self):
+        both = {k: _words(WATER)[k] for k in ("a3874", "a3875")}
+        cache = _map(WATER, _delta(both), RegisterCache(), 0).cache
+        lost = mark_data_loss(cache, reason="arrival_gap", received_at=T0 + timedelta(seconds=1))
+        body = _map(WATER, _delta({"a3874": both["a3874"]}), lost, 2).body
+        self.assertEqual(body["snapshot"]["status"], SNAPSHOT_NO_FULL_FRAME)
+        self.assertEqual(body["parameters"]["water_flow_rate_m3h"]["words"], WORDS_CARRIED)
+        self.assertEqual(body["snapshot"]["values_stale"], 0)       # staleness needs an anchor
+        self.assertEqual(body["snapshot"]["suspected_loss"]["reason"], "arrival_gap")
+
+    def test_full_frame_overdue_after_more_than_thirty_minutes(self):
+        cache = _map(WATER, _full(WATER), RegisterCache(), 0).cache
+        on_time = _map(WATER, _delta({"a3874": 1}), cache, 1800).body["snapshot"]
+        late = _map(WATER, _delta({"a3874": 1}), cache, 1801).body["snapshot"]
+        self.assertEqual((on_time["full_frame_interval_seconds"], on_time["full_frame_overdue"],
+                          on_time["anchor_age_seconds"]), (1800.0, False, 1800.0))
+        self.assertEqual((late["full_frame_overdue"], late["anchor_age_seconds"]), (True, 1801.0))
+
+    def test_only_ascii_digits_make_a_key_plain_numeric(self):
+        unicode_digits = ["²", "³", "¹"] + [chr(0x660 + i) for i in range(10)]    # super/Arabic-Indic
+        extra = {key: 1 for key in unicode_digits}
+        self.assertTrue(all(key.isdigit() for key in extra))
+        body = _map(WATER, _delta(_words(WATER), **extra), RegisterCache()).body
+        self.assertEqual(body["frame_type"], "delta")
+
+    def test_floats_just_below_the_float32_maximum_do_not_crash(self):
+        # Short texts of these values round up past the float32 maximum and cannot be packed.
+        text = tram_tong_map.float32_text(0x7F7F, 0xFFFF)
+        self.assertEqual(struct.pack(">f", float(text)), struct.pack(">HH", 0x7F7F, 0xFFFF))  # round-trips
+        self.assertEqual(tram_tong_map.float32_text(0xFF7F, 0xFFFF), "-" + text)
+        mapped = _map(WATER, _full(WATER, {**_words(WATER), "a3874": 0xFFFF, "a3875": 0x7F7F}),
+                      RegisterCache())
+        self.assertEqual(mapped.body["parameters"]["water_flow_rate_m3h"]["value"], text)
 
     def test_four_word_total_is_stale_when_only_some_of_its_words_were_refreshed(self):
         cache = _map(LNG, _full(LNG), RegisterCache(), 0).cache
@@ -317,6 +361,38 @@ class DecodeWorkerWaterGasTests(unittest.TestCase):
                                         max_total_output_bytes=1048576)
             self.assertEqual((quality.accepted, quality.rejected, quality.register_frames_skipped),
                              (0, 1, 5))
+
+    def test_saved_cache_of_another_version_or_station_is_refused_and_a_good_one_is_read(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
+            path = Path(directory) / "ledger.sqlite"
+            ledger = SQLiteLedger(path)
+            config = _config()
+            key = decode_worker_key(config)
+            ledger.append_raw(_raw(_full(WATER)), topic=WATER.topic)
+            self.assertEqual(_poll(ledger, config).accepted, 1)
+            stream = WATER.cache_stream_key()
+
+            def tamper(**columns):
+                import sqlite3
+                with sqlite3.connect(path) as conn:
+                    for column, value in columns.items():
+                        conn.execute(f"UPDATE worker_states SET {column} = ? "
+                                     "WHERE worker_key = ? AND stream_key = ?", (value, key, stream))
+
+            good = ledger.get_worker_state(key, stream)
+            ids = [ledger.append_raw(_raw(_delta({"a3874": 1})), topic=WATER.topic).identifier]
+            tamper(state_version="water-gas-register-cache-v0")
+            with self.assertRaisesRegex(ValueError, "version differs"):
+                _poll(ledger, config)
+            tamper(state_version=tram_tong_map.CACHE_STATE_VERSION)          # the electric version
+            with self.assertRaisesRegex(ValueError, "version differs"):
+                _poll(ledger, config)
+            tamper(state_version=good.state_version, body=json.dumps({**good.body, "words": {"a2013": 1}}))
+            with self.assertRaisesRegex(ValueError, "invalid word"):          # a CNG key in a water cache
+                _poll(ledger, config)
+            tamper(body=json.dumps(good.body))                                # restored: read normally
+            self.assertEqual(_poll(ledger, config).accepted, 1)
+            self.assertEqual(ledger.get_worker_l1(key, ids[0]).status, "accepted")
 
     def test_an_unreadable_frame_marks_loss_on_its_own_station_only(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
