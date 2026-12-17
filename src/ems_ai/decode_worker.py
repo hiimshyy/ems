@@ -11,17 +11,18 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
+from typing import Callable, Mapping
 
 from .contract import CONTRACT_VERSION, Measurement, parse_measurement
 from .engine import EngineConfig
 from .ledger_adapter import decode_record, parse_json_object
 from .storage import RawRecord, SQLiteLedger, WorkerL1Input, WorkerStateUpdate
-from . import tram_tong_map
+from . import tram_tong_map, water_gas_map
 
 
-DECODER_VERSION = "draft-l1-page-v5"
+DECODER_VERSION = "draft-l1-page-v6"
 DECODER_SOURCE_FILES = ("contract.py", "ledger_adapter.py", "decode_worker.py",
-                        "tram_tong_map.py")
+                        "tram_tong_map.py", "water_gas_map.py")
 
 
 @dataclass(frozen=True)
@@ -89,12 +90,42 @@ def _measurement_body(item: Measurement, normalization: str | None = None) -> di
     return body
 
 
-def _tram_tong_output(record: RawRecord, cached: tram_tong_map.RegisterCache
-                      ) -> tuple[str, dict[str, object], tram_tong_map.RegisterCache]:
+@dataclass(frozen=True)
+class _RegisterMapper:
+    """One register-frame topic: its mapper, cache stream key and cache state."""
+
+    cache_key: str
+    cache_state_version: str
+    register_map_version: str
+    map_frame: Callable[..., tram_tong_map.FrameMapping]
+    cache_from_state: Callable[[Mapping[str, object]], tram_tong_map.RegisterCache]
+
+
+_REGISTER_MAPPERS: dict[str, _RegisterMapper] = {
+    tram_tong_map.TOPIC: _RegisterMapper(
+        tram_tong_map.cache_stream_key(), tram_tong_map.CACHE_STATE_VERSION,
+        tram_tong_map.REGISTER_MAP_VERSION, tram_tong_map.map_frame,
+        tram_tong_map.RegisterCache.from_state_body,
+    ),
+    **{
+        station.topic: _RegisterMapper(
+            station.cache_stream_key(), water_gas_map.CACHE_STATE_VERSION,
+            water_gas_map.REGISTER_MAP_VERSION, station.map_frame,
+            station.cache_from_state_body,
+        )
+        for station in water_gas_map.STATIONS
+    },
+}
+
+
+def _register_frame_output(record: RawRecord, cached: tram_tong_map.RegisterCache,
+                           mapper: _RegisterMapper
+                           ) -> tuple[str, dict[str, object], tram_tong_map.RegisterCache]:
     """Map one main-station frame; return (status, L1 body, updated cache).
 
     Every rejection goes through ``tram_tong_map.mark_rejected_frame``, which
-    decides whether it marks a suspected data loss.
+    decides whether it marks a suspected data loss. The station only changes
+    which ``map_frame`` reads the payload.
     """
     payload, error, normalization = parse_json_object(record)
     if error is not None or payload is None:
@@ -105,7 +136,7 @@ def _tram_tong_output(record: RawRecord, cached: tram_tong_map.RegisterCache
         cache = tram_tong_map.mark_rejected_frame(
             cached, code=error, received_at=record.received_at)
     else:
-        mapped = tram_tong_map.map_frame(
+        mapped = mapper.map_frame(
             payload.payload, cached,
             raw_event_id=record.event_id, received_at=record.received_at,
         )
@@ -116,7 +147,7 @@ def _tram_tong_output(record: RawRecord, cached: tram_tong_map.RegisterCache
                 cache, code=mapped.error, received_at=record.received_at)
             body = {
                 "stage": "gateway_mapping",
-                "register_map_version": tram_tong_map.REGISTER_MAP_VERSION,
+                "register_map_version": mapper.register_map_version,
                 "issues": [{"code": mapped.error, "field": mapped.field}],
             }
         else:
@@ -154,23 +185,28 @@ def poll_decode_page(
         return None
     outputs: list[WorkerL1Input] = []
     accepted = 0
-    cache_key = tram_tong_map.cache_stream_key()
-    cache: tram_tong_map.RegisterCache | None = None
-    cache_changed = False
+    # One word cache per register-frame topic, loaded on first use in this page.
+    caches: dict[str, tram_tong_map.RegisterCache] = {}
+    mappers_used: dict[str, _RegisterMapper] = {}
+    changed_caches: set[str] = set()
     for raw_item in page.items:
-        if raw_item.record.topic == tram_tong_map.TOPIC:
+        mapper = _REGISTER_MAPPERS.get(raw_item.record.topic)
+        if mapper is not None:
+            cache = caches.get(mapper.cache_key)
             if cache is None:
-                saved = ledger.get_worker_state(key, cache_key)
+                saved = ledger.get_worker_state(key, mapper.cache_key)
                 if saved is None:
                     cache = tram_tong_map.RegisterCache()
-                elif saved.state_version != tram_tong_map.CACHE_STATE_VERSION:
+                elif saved.state_version != mapper.cache_state_version:
                     raise ValueError("register cache state version differs from mapper")
                 else:
-                    cache = tram_tong_map.RegisterCache.from_state_body(saved.body)
-            status, body, updated = _tram_tong_output(raw_item.record, cache)
+                    cache = mapper.cache_from_state(saved.body)
+                caches[mapper.cache_key] = cache
+                mappers_used[mapper.cache_key] = mapper
+            status, body, updated = _register_frame_output(raw_item.record, cache, mapper)
             if updated != cache:
-                cache = updated
-                cache_changed = True
+                caches[mapper.cache_key] = updated
+                changed_caches.add(mapper.cache_key)
             if status == "accepted":
                 accepted += 1
             outputs.append(WorkerL1Input(
@@ -212,11 +248,11 @@ def poll_decode_page(
         outputs.append(WorkerL1Input(
             raw_item.rowid, raw_item.record.event_id, status, body,
         ))
-    states: list[WorkerStateUpdate] = []
-    if cache_changed and cache is not None:
-        states.append(WorkerStateUpdate(
-            cache_key, tram_tong_map.CACHE_STATE_VERSION, cache.to_state_body(),
-        ))
+    states = [
+        WorkerStateUpdate(cache_key, mappers_used[cache_key].cache_state_version,
+                          caches[cache_key].to_state_body())
+        for cache_key in sorted(changed_caches)
+    ]
     committed = ledger.commit_worker_page(
         worker_key=key, expected_after_rowid=after, page=page,
         state_updates=states, l1_records=outputs,
